@@ -16,6 +16,7 @@ public sealed class AudioRecorder : IDisposable
     public bool IsRecording => _input is not null && Volatile.Read(ref _stopping) == 0;
     public TimeSpan Duration => DateTimeOffset.Now - _started;
     public int SilenceMilliseconds { get; set; } = 900;
+    public bool AutoFinishEnabled { get; set; }
     public int DeviceNumber { get; set; } = 0;
     public event Action<float>? LevelChanged;
     public event Action? SilenceReached;
@@ -33,7 +34,7 @@ public sealed class AudioRecorder : IDisposable
         _silenceTimer = new System.Timers.Timer(100) { AutoReset = true };
         _silenceTimer.Elapsed += (_, _) =>
         {
-            if (_heardSpeech && Duration.TotalMilliseconds > 900 && (DateTimeOffset.Now - _lastSpeech).TotalMilliseconds >= SilenceMilliseconds)
+            if (AutoFinishEnabled && _heardSpeech && Duration.TotalMilliseconds > 900 && (DateTimeOffset.Now - _lastSpeech).TotalMilliseconds >= SilenceMilliseconds)
                 SilenceReached?.Invoke();
         };
         _silenceTimer.Start();

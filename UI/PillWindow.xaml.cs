@@ -30,11 +30,13 @@ public partial class PillWindow : Window
         HistoryCombo.Text = history.Any() ? "Recent dictations…" : "No dictation history yet";
     }
 
-    public void BeginListening(RewriteMode mode, bool hasTarget)
+    public void BeginListening(RewriteMode mode, bool hasTarget, bool autoFinish)
     {
         ModeText.Text = mode.ToString().ToUpperInvariant();
         StateTitle.Text = "Listening";
-        StateSubtitle.Text = hasTarget ? "Win+H to finish · Esc to cancel" : "No text field focused — result will stay in history";
+        StateSubtitle.Text = !hasTarget
+            ? "No text field focused — result will stay in history"
+            : autoFinish ? "Esc to finish · pauses may finish automatically" : "Esc to finish · take as long as you need";
         StateDot.Background = Brush("#4A8CFF");
         LiveText.Text = "Start speaking…";
         ResultPanel.Visibility = Visibility.Collapsed;

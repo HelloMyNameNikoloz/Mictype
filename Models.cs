@@ -18,6 +18,7 @@ public sealed class AppSettings
     public bool KeepOllamaWarm { get; set; } = true;
     public string Language { get; set; } = "en";
     public int MicrophoneDeviceNumber { get; set; } = 0;
+    public bool AutoFinishEnabled { get; set; } = false;
     public int SilenceMilliseconds { get; set; } = 900;
     public int HistoryLimit { get; set; } = 100;
 }

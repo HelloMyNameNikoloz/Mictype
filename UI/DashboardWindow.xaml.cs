@@ -94,7 +94,9 @@ public partial class DashboardWindow : Window
         OllamaCheck.IsChecked = _settings.UseOllama;
         WarmCheck.IsChecked = _settings.KeepOllamaWarm;
         WarmCheck.IsEnabled = _settings.UseOllama;
+        AutoFinishCheck.IsChecked = _settings.AutoFinishEnabled;
         SilenceSlider.Value = _settings.SilenceMilliseconds;
+        SilenceSlider.IsEnabled = _settings.AutoFinishEnabled;
         MicrophoneCombo.SelectedValue = _settings.MicrophoneDeviceNumber;
         if (MicrophoneCombo.SelectedIndex < 0 && MicrophoneCombo.Items.Count > 0) MicrophoneCombo.SelectedIndex = 0;
         _loadingSettings = false;
@@ -107,9 +109,11 @@ public partial class DashboardWindow : Window
         _settings.Mode = ModeCombo.SelectedItem is RewriteMode mode ? mode : RewriteMode.Literal;
         _settings.UseOllama = OllamaCheck.IsChecked == true;
         _settings.KeepOllamaWarm = WarmCheck.IsChecked == true;
+        _settings.AutoFinishEnabled = AutoFinishCheck.IsChecked == true;
         _settings.SilenceMilliseconds = (int)SilenceSlider.Value;
         _settings.MicrophoneDeviceNumber = MicrophoneCombo.SelectedValue is int device ? device : 0;
         WarmCheck.IsEnabled = _settings.UseOllama;
+        SilenceSlider.IsEnabled = _settings.AutoFinishEnabled;
     }
 
     private void ScheduleApply()
@@ -122,7 +126,13 @@ public partial class DashboardWindow : Window
 
     private void SilenceSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (SilenceLabel is not null) SilenceLabel.Text = $"Finish after {(int)e.NewValue} ms of silence";
+        if (SilenceLabel is not null) SilenceLabel.Text = $"{(int)e.NewValue} ms";
+        ScheduleApply();
+    }
+
+    private void AutoFinishCheck_Click(object sender, RoutedEventArgs e)
+    {
+        SilenceSlider.IsEnabled = AutoFinishCheck.IsChecked == true;
         ScheduleApply();
     }
 

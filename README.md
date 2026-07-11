@@ -5,7 +5,7 @@ Local Windows smart dictation that replaces `Win+H` while enabled.
 ## What it does
 
 - Lives in the Windows notification area and starts at sign-in.
-- Press `Win+H` to begin; press it again or pause to finish.
+- Press `Win+H` to begin and `Escape` to finish.
 - Shows live Whisper text in a floating pill.
 - Can optionally use local `gpt-oss:20b` through Ollama for cleanup; it is disabled by default.
 - Pastes into the text field that was focused when dictation began.
@@ -34,13 +34,15 @@ The dashboard uses pane-based navigation and grouped, automatically saved settin
 
 ## Controls
 
-- `Win+H`: start/finish dictation
-- Tray icon double-click: show recent history
+- `Win+H`: start dictation
+- `Escape`: finish and insert the current dictation
 - Tray icon double-click or **Open MicType**: open the dashboard
 - Tray menu: enable/disable, independently toggle Ollama, select rewrite mode, startup, exit
 - `Keep Ollama warm`: faster Polish/Smart responses; turn it off to release the large model after each use
 
 Literal mode or disabling `Use Ollama refinement` bypasses the language model completely. The Whisper transcript is inserted as soon as transcription finishes.
+
+Silence-based automatic finishing is optional and disabled by default, so pauses for thinking do not interrupt a dictation.
 
 To insert an older entry somewhere else, focus the destination field, press `Win+H`, and choose the entry from the pill's history dropdown. MicType cancels the new recording and inserts that saved entry.
 

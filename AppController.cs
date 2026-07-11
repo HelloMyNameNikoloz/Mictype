@@ -48,9 +48,10 @@ public sealed class AppController : IDisposable
 
         _keyboard.Enabled = _settings.Enabled;
         _keyboard.WinHPressed += () => Application.Current.Dispatcher.BeginInvoke(ToggleDictation);
-        _keyboard.EscapePressed += () => Application.Current.Dispatcher.BeginInvoke(CancelDictation);
+        _keyboard.EscapePressed += () => Application.Current.Dispatcher.BeginInvoke(() => _ = StopDictationAsync());
         _keyboard.Install();
         _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
+        _recorder.AutoFinishEnabled = _settings.AutoFinishEnabled;
         _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
         _recorder.LevelChanged += level => Application.Current.Dispatcher.BeginInvoke(() => _pill.SetLevel(level));
         _recorder.SilenceReached += () => Application.Current.Dispatcher.BeginInvoke(() => _ = StopDictationAsync());
@@ -125,6 +126,7 @@ public sealed class AppController : IDisposable
     {
         _keyboard.Enabled = _settings.Enabled;
         _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
+        _recorder.AutoFinishEnabled = _settings.AutoFinishEnabled;
         _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
         StartupService.SetEnabled(_settings.StartWithWindows);
         await _storage.SaveSettingsAsync(_settings);
@@ -139,7 +141,11 @@ public sealed class AppController : IDisposable
     {
         _storage.Log("Win+H intercepted");
         if (!_settings.Enabled) return;
-        if (_recorder.IsRecording) { _ = StopDictationAsync(); return; }
+        if (_recorder.IsRecording)
+        {
+            _pill.SetState("Still listening", "Press Escape when you are finished", "#4A8CFF");
+            return;
+        }
         if (_processing) return;
         StartDictation();
     }
@@ -148,7 +154,7 @@ public sealed class AppController : IDisposable
     {
         _target = _inserter.CaptureTarget();
         _pill.SetHistory(_history);
-        _pill.BeginListening(_settings.Mode, _target.IsEditable);
+        _pill.BeginListening(_settings.Mode, _target.IsEditable, _settings.AutoFinishEnabled);
         try
         {
             _recorder.Start();

@@ -30,6 +30,16 @@ public sealed class AppController : IDisposable
     private bool _processing;
     private bool _disposed;
 
+    // Long dictations are transcribed incrementally: finished stretches of audio are cut at
+    // pauses, transcribed once in the background, and appended to _committed. Only the short
+    // tail still being spoken is ever retranscribed, so a 30-minute dictation stays cheap
+    // while still producing a single history entry at the end.
+    private const int ChunkMinSeconds = 20;
+    private const int ChunkMaxSeconds = 45;
+    private readonly System.Text.StringBuilder _committed = new();
+    private readonly object _textSync = new();
+    private Task _chunkChain = Task.CompletedTask;
+
     public AppController()
     {
         _settings = _storage.LoadSettings();
@@ -65,14 +75,8 @@ public sealed class AppController : IDisposable
             });
         };
         _partialTimer.Tick += async (_, _) => await UpdatePartialAsync();
-        _pill.SetHistory(_history);
         _pill.HideRequested += () => _pill.Hide();
         _pill.CopyRequested += text => { _inserter.Copy(text); _pill.SetState("Copied", "Ready to paste anywhere", "#3BC985"); };
-        _pill.HistorySelected += entry =>
-        {
-            if (_recorder.IsRecording) CancelDictation();
-            _ = UseHistoryAsync(entry);
-        };
         Application.Current.MainWindow = _pill;
 
         StartupService.SetEnabled(_settings.StartWithWindows);
@@ -109,13 +113,11 @@ public sealed class AppController : IDisposable
             {
                 _history.Remove(entry);
                 _ = _storage.SaveHistoryAsync(_history);
-                _pill.SetHistory(_history);
             };
             _dashboard.ClearRequested += () =>
             {
                 _history.Clear();
                 _ = _storage.SaveHistoryAsync(_history);
-                _pill.SetHistory(_history);
             };
         }
         _dashboard.SetReady(_whisper.IsReady);
@@ -153,8 +155,10 @@ public sealed class AppController : IDisposable
     private void StartDictation()
     {
         _target = _inserter.CaptureTarget();
-        _pill.SetHistory(_history);
-        _pill.BeginListening(_settings.Mode, _target.IsEditable, _settings.AutoFinishEnabled);
+        lock (_textSync) _committed.Clear();
+        _chunkChain = Task.CompletedTask;
+        _pill.SetTargetWindow(_target.WindowHandle);
+        _pill.BeginListening(_target.IsEditable, _settings.AutoFinishEnabled);
         try
         {
             _recorder.Start();
@@ -178,14 +182,55 @@ public sealed class AppController : IDisposable
     private async Task UpdatePartialAsync()
     {
         if (!_recorder.IsRecording || _recorder.Duration.TotalSeconds < 1) return;
+        var chunk = _recorder.TryTakeChunkWav(ChunkMinSeconds, ChunkMaxSeconds);
+        if (chunk is not null) QueueChunk(chunk);
+        if (_recorder.UncommittedDuration.TotalSeconds < 1)
+        {
+            _pill.SetLiveText(CommittedText());
+            return;
+        }
         var wav = _recorder.SnapshotWav();
         try
         {
-            var partial = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, true));
-            if (!string.IsNullOrWhiteSpace(partial)) _pill.SetLiveText(partial);
+            var partial = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, true, PromptTail()));
+            if (!_recorder.IsRecording) return;
+            if (!string.IsNullOrWhiteSpace(partial)) _pill.SetLiveText(Combine(CommittedText(), partial));
         }
         catch { }
     }
+
+    private void QueueChunk(byte[] wav)
+    {
+        var previous = _chunkChain;
+        _chunkChain = Task.Run(async () =>
+        {
+            await previous;
+            try
+            {
+                var text = await _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail());
+                if (!string.IsNullOrWhiteSpace(text))
+                    lock (_textSync)
+                    {
+                        if (_committed.Length > 0) _committed.Append(' ');
+                        _committed.Append(text.Trim());
+                    }
+            }
+            catch (Exception ex) { _storage.Log("Chunk transcription failed: " + ex); }
+        });
+    }
+
+    private string CommittedText() { lock (_textSync) return _committed.ToString(); }
+
+    private string? PromptTail()
+    {
+        var text = CommittedText();
+        return text.Length == 0 ? null : text.Length <= 200 ? text : text[^200..];
+    }
+
+    private static string Combine(string committed, string tail) =>
+        string.IsNullOrWhiteSpace(committed) ? tail.Trim()
+        : string.IsNullOrWhiteSpace(tail) ? committed
+        : committed + " " + tail.Trim();
 
     private async Task StopDictationAsync()
     {
@@ -194,11 +239,17 @@ public sealed class AppController : IDisposable
         _keyboard.CaptureEscape = false;
         _partialTimer.Stop();
         var wav = _recorder.Stop();
-        _storage.Log("Recording stopped; transcription starting");
+        _storage.Log("Recording stopped; finishing transcription");
         try
         {
             _pill.SetState("Transcribing", "Turning speech into text…", "#8B6FE8");
-            var raw = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language));
+            await _chunkChain; // every background chunk is committed, in order
+            var raw = CommittedText();
+            if (wav.LongLength - 44 >= 32000 / 3) // tail holds at least ~⅓ second of audio
+            {
+                var tail = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail()));
+                raw = Combine(raw, tail ?? "");
+            }
             if (string.IsNullOrWhiteSpace(raw))
             {
                 _pill.SetError("I couldn't hear enough speech to transcribe.");
@@ -221,38 +272,11 @@ public sealed class AppController : IDisposable
             _history.Insert(0, entry);
             while (_history.Count > _settings.HistoryLimit) _history.RemoveAt(_history.Count - 1);
             await _storage.SaveHistoryAsync(_history);
-            _pill.SetHistory(_history);
-            _pill.ShowResult(raw, final, inserted);
-            if (inserted) { await Task.Delay(1700); _pill.Hide(); }
+            _pill.ShowResult(final, inserted);
+            if (inserted) { await Task.Delay(1500); _pill.Hide(); }
         }
         catch (Exception ex) { _storage.Log("Dictation failed: " + ex); _pill.SetError(ex.Message); }
         finally { _processing = false; }
-    }
-
-    private async Task UseHistoryAsync(HistoryEntry entry)
-    {
-        var target = _target ?? _inserter.CaptureTarget();
-        if (target.IsEditable && await _inserter.InsertAsync(target, entry.FinalText))
-        {
-            _pill.SetState("Inserted from history", target.ApplicationName, "#3BC985");
-            await Task.Delay(1100);
-            _pill.Hide();
-        }
-        else
-        {
-            _inserter.Copy(entry.FinalText);
-            _pill.SetState("Copied from history", "No editable field was focused", "#F0A94A");
-        }
-    }
-
-    private void ShowHistoryOnly()
-    {
-        _target = _inserter.CaptureTarget();
-        _pill.SetHistory(_history);
-        _pill.SetState("Dictation history", "Choose an item to insert or copy", "#4A8CFF");
-        _pill.SetLiveText(_history.Count == 0 ? "No dictations yet — press Win+H and start speaking." : "Your recent dictations are available below.");
-        _pill.Show();
-        _pill.PositionAtBottom();
     }
 
     private void BuildTrayMenu()

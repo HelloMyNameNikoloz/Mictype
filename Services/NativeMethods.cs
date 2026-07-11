@@ -13,6 +13,7 @@ internal static class NativeMethods
     internal const int VkRwin = 0x5C;
     internal const int VkH = 0x48;
     internal const int VkEscape = 0x1B;
+    internal const ushort VkNone = 0xFF;
     internal const int InputKeyboard = 1;
     internal const uint KeyUp = 0x0002;
 
@@ -23,10 +24,18 @@ internal static class NativeMethods
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct Input { public uint type; public InputUnion data; }
+    // The union must include the (larger) mouse member: without it INPUT marshals to 32 bytes
+    // instead of 40 and SendInput rejects every call with ERROR_INVALID_PARAMETER.
     [StructLayout(LayoutKind.Explicit)]
-    internal struct InputUnion { [FieldOffset(0)] public KeyboardInput keyboard; }
+    internal struct InputUnion
+    {
+        [FieldOffset(0)] public KeyboardInput keyboard;
+        [FieldOffset(0)] public MouseInput mouse;
+    }
     [StructLayout(LayoutKind.Sequential)]
     internal struct KeyboardInput { public ushort vk, scan; public uint flags, time; public UIntPtr extraInfo; }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MouseInput { public int dx, dy; public uint mouseData, flags, time; public UIntPtr extraInfo; }
 
     [DllImport("user32.dll", SetLastError = true)] internal static extern IntPtr SetWindowsHookEx(int idHook, HookProc callback, IntPtr module, uint threadId);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool UnhookWindowsHookEx(IntPtr hook);

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Whisper.net;
 using Whisper.net.Ggml;
 
@@ -6,6 +7,10 @@ namespace MicType.Services;
 
 public sealed class WhisperService : IDisposable
 {
+    // Whisper annotates non-speech as bracketed tokens such as [BLANK_AUDIO] or [MUSIC].
+    private static readonly Regex NoiseTokens = new(@"\[[A-Za-z0-9 _\-]{1,30}\]", RegexOptions.Compiled);
+    private static readonly Regex ExtraSpaces = new(@"\s{2,}", RegexOptions.Compiled);
+
     private readonly string _modelPath;
     private readonly SemaphoreSlim _inference = new(1, 1);
     private readonly SemaphoreSlim _initialization = new(1, 1);
@@ -38,7 +43,7 @@ public sealed class WhisperService : IDisposable
         finally { _initialization.Release(); }
     }
 
-    public async Task<string?> TranscribeAsync(byte[] wav, string language, bool skipIfBusy = false)
+    public async Task<string?> TranscribeAsync(byte[] wav, string language, bool skipIfBusy = false, string? prompt = null)
     {
         await EnsureReadyAsync();
         if (skipIfBusy)
@@ -49,11 +54,14 @@ public sealed class WhisperService : IDisposable
 
         try
         {
-            using var processor = _factory!.CreateBuilder().WithLanguage(language).Build();
+            var builder = _factory!.CreateBuilder().WithLanguage(language);
+            if (!string.IsNullOrWhiteSpace(prompt)) builder = builder.WithPrompt(prompt);
+            using var processor = builder.Build();
             await using var audio = new MemoryStream(wav, writable: false);
             var text = new StringBuilder();
             await foreach (var segment in processor.ProcessAsync(audio)) text.Append(segment.Text);
-            return text.ToString().Trim();
+            var cleaned = NoiseTokens.Replace(text.ToString(), " ");
+            return ExtraSpaces.Replace(cleaned, " ").Trim();
         }
         finally { _inference.Release(); }
     }

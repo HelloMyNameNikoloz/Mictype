@@ -40,6 +40,10 @@ public sealed class KeyboardHook : IDisposable
             if (!_swallowHUp)
             {
                 _swallowHUp = true;
+                // The shell treats a Win press with no other key reaching it as "open Start".
+                // Injecting a no-op key while Win is still down prevents the swallowed H
+                // from leaving Windows with what looks like a bare Win press-release.
+                SendDummyKey();
                 WinHPressed?.Invoke();
             }
             return (IntPtr)1;
@@ -58,6 +62,26 @@ public sealed class KeyboardHook : IDisposable
         }
 
         return NativeMethods.CallNextHookEx(_hook, code, message, data);
+    }
+
+    private static void SendDummyKey()
+    {
+        // Down + up: the shell only skips the Start menu when a key was pressed
+        // (not merely released) between Win going down and Win going up.
+        var inputs = new[]
+        {
+            new NativeMethods.Input
+            {
+                type = NativeMethods.InputKeyboard,
+                data = new NativeMethods.InputUnion { keyboard = new NativeMethods.KeyboardInput { vk = NativeMethods.VkNone } }
+            },
+            new NativeMethods.Input
+            {
+                type = NativeMethods.InputKeyboard,
+                data = new NativeMethods.InputUnion { keyboard = new NativeMethods.KeyboardInput { vk = NativeMethods.VkNone, flags = NativeMethods.KeyUp } }
+            }
+        };
+        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.Input>());
     }
 
     public void Dispose()

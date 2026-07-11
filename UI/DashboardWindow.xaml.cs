@@ -37,6 +37,13 @@ public partial class DashboardWindow : Window
         InitializeComponent();
 
         ModeCombo.ItemsSource = Enum.GetValues<RewriteMode>();
+        ModelCombo.ItemsSource = new[]
+        {
+            new ModelChoice(WhisperModel.SmallEnglish, "Small — fastest"),
+            new ModelChoice(WhisperModel.MediumEnglish, "Medium — better"),
+            new ModelChoice(WhisperModel.LargeTurbo, "Large Turbo — great, quick"),
+            new ModelChoice(WhisperModel.Large, "Large v3 — maximum accuracy")
+        };
         var microphones = Enumerable.Range(0, WaveIn.DeviceCount)
             .Select(i => new MicrophoneChoice(i, WaveIn.GetCapabilities(i).ProductName)).ToList();
         MicrophoneCombo.ItemsSource = microphones;
@@ -51,6 +58,7 @@ public partial class DashboardWindow : Window
         StartupCheck.Click += (_, _) => ScheduleApply();
         WarmCheck.Click += (_, _) => ScheduleApply();
         ModeCombo.SelectionChanged += (_, _) => ScheduleApply();
+        ModelCombo.SelectionChanged += (_, _) => ScheduleApply();
         MicrophoneCombo.SelectionChanged += (_, _) => ScheduleApply();
         _loadingSettings = false;
 
@@ -91,6 +99,7 @@ public partial class DashboardWindow : Window
         EnabledCheck.IsChecked = _settings.Enabled;
         StartupCheck.IsChecked = _settings.StartWithWindows;
         ModeCombo.SelectedItem = _settings.Mode;
+        ModelCombo.SelectedValue = _settings.WhisperModel;
         OllamaCheck.IsChecked = _settings.UseOllama;
         WarmCheck.IsChecked = _settings.KeepOllamaWarm;
         WarmCheck.IsEnabled = _settings.UseOllama;
@@ -107,6 +116,7 @@ public partial class DashboardWindow : Window
         _settings.Enabled = EnabledCheck.IsChecked == true;
         _settings.StartWithWindows = StartupCheck.IsChecked == true;
         _settings.Mode = ModeCombo.SelectedItem is RewriteMode mode ? mode : RewriteMode.Literal;
+        _settings.WhisperModel = ModelCombo.SelectedValue is WhisperModel model ? model : WhisperModel.Large;
         _settings.UseOllama = OllamaCheck.IsChecked == true;
         _settings.KeepOllamaWarm = WarmCheck.IsChecked == true;
         _settings.AutoFinishEnabled = AutoFinishCheck.IsChecked == true;
@@ -197,5 +207,10 @@ public partial class DashboardWindow : Window
     private sealed record MicrophoneChoice(int Number, string Name)
     {
         public override string ToString() => Name;
+    }
+
+    private sealed record ModelChoice(WhisperModel Value, string Label)
+    {
+        public override string ToString() => Label;
     }
 }

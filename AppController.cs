@@ -44,7 +44,7 @@ public sealed class AppController : IDisposable
     {
         _settings = _storage.LoadSettings();
         _history = new ObservableCollection<HistoryEntry>(_storage.LoadHistory().OrderByDescending(x => x.CreatedAt));
-        _whisper = new WhisperService(_storage);
+        _whisper = new WhisperService(_storage, _settings.WhisperModel);
     }
 
     public void Log(string message) => _storage.Log(message);
@@ -142,6 +142,16 @@ public sealed class AppController : IDisposable
         _recorder.AutoFinishEnabled = _settings.AutoFinishEnabled;
         _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
         StartupService.SetEnabled(_settings.StartWithWindows);
+        _whisper.SetModel(_settings.WhisperModel);
+        _ = Task.Run(async () =>
+        {
+            try { await _whisper.EnsureReadyAsync(); }
+            catch (Exception ex)
+            {
+                _storage.Log("Whisper model load failed: " + ex);
+                _ = Application.Current.Dispatcher.BeginInvoke(() => _pill.SetError("Whisper model load failed: " + ex.Message));
+            }
+        });
         await _storage.SaveSettingsAsync(_settings);
         if (!_settings.UseOllama || _settings.Mode == RewriteMode.Literal)
             await _ollama.UnloadAsync(_settings.OllamaModel);
@@ -225,7 +235,7 @@ public sealed class AppController : IDisposable
             await previous;
             try
             {
-                var text = await _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail());
+                var text = await _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail(), bestQuality: true);
                 if (!string.IsNullOrWhiteSpace(text))
                     lock (_textSync)
                     {
@@ -265,7 +275,7 @@ public sealed class AppController : IDisposable
             var raw = CommittedText();
             if (wav.LongLength - 44 >= 32000 / 3) // tail holds at least ~⅓ second of audio
             {
-                var tail = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail()));
+                var tail = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail(), bestQuality: true));
                 raw = Combine(raw, tail ?? "");
             }
             if (string.IsNullOrWhiteSpace(raw))

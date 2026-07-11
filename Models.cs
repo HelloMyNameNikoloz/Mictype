@@ -8,6 +8,14 @@ public enum RewriteMode
     Smart
 }
 
+public enum WhisperModel
+{
+    SmallEnglish,
+    MediumEnglish,
+    LargeTurbo,
+    Large
+}
+
 public sealed class AppSettings
 {
     public bool Enabled { get; set; } = true;
@@ -17,6 +25,7 @@ public sealed class AppSettings
     public bool UseOllama { get; set; } = false;
     public bool KeepOllamaWarm { get; set; } = true;
     public string Language { get; set; } = "en";
+    public WhisperModel WhisperModel { get; set; } = WhisperModel.Large;
     public int MicrophoneDeviceNumber { get; set; } = 0;
     public bool AutoFinishEnabled { get; set; } = false;
     public int SilenceMilliseconds { get; set; } = 900;

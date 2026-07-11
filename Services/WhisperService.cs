@@ -11,39 +11,68 @@ public sealed class WhisperService : IDisposable
     private static readonly Regex NoiseTokens = new(@"\[[A-Za-z0-9 _\-]{1,30}\]", RegexOptions.Compiled);
     private static readonly Regex ExtraSpaces = new(@"\s{2,}", RegexOptions.Compiled);
 
-    private readonly string _modelPath;
+    private readonly AppStorage _storage;
     private readonly SemaphoreSlim _inference = new(1, 1);
     private readonly SemaphoreSlim _initialization = new(1, 1);
     private WhisperFactory? _factory;
+    private WhisperModel _loadedModel;
+    private volatile WhisperModel _model;
 
     public bool IsReady => _factory is not null;
     public event Action<string>? StatusChanged;
 
-    public WhisperService(AppStorage storage) => _modelPath = Path.Combine(storage.Models, "ggml-small.en.bin");
+    public WhisperService(AppStorage storage, WhisperModel model)
+    {
+        _storage = storage;
+        _model = model;
+    }
+
+    /// <summary>Takes effect on the next transcription (or EnsureReadyAsync call).</summary>
+    public void SetModel(WhisperModel model) => _model = model;
+
+    private static (GgmlType Type, string File, string Label) Spec(WhisperModel model) => model switch
+    {
+        WhisperModel.SmallEnglish => (GgmlType.SmallEn, "ggml-small.en.bin", "small.en (~490 MB)"),
+        WhisperModel.MediumEnglish => (GgmlType.MediumEn, "ggml-medium.en.bin", "medium.en (~1.5 GB)"),
+        WhisperModel.LargeTurbo => (GgmlType.LargeV3Turbo, "ggml-large-v3-turbo.bin", "large-v3-turbo (~1.6 GB)"),
+        _ => (GgmlType.LargeV3, "ggml-large-v3.bin", "large-v3 (~3 GB)")
+    };
 
     public async Task EnsureReadyAsync()
     {
-        if (_factory is not null) return;
+        if (_factory is not null && _loadedModel == _model) return;
         await _initialization.WaitAsync();
         try
         {
-            if (_factory is not null) return;
-            if (!File.Exists(_modelPath))
+            var desired = _model;
+            if (_factory is not null && _loadedModel == desired) return;
+            var spec = Spec(desired);
+            var path = Path.Combine(_storage.Models, spec.File);
+            if (!File.Exists(path))
             {
-                StatusChanged?.Invoke("Downloading Whisper small.en…");
-                var temp = _modelPath + ".download";
-                await using var model = await WhisperGgmlDownloader.Default.GetGgmlModelAsync(GgmlType.SmallEn);
+                StatusChanged?.Invoke($"Downloading Whisper {spec.Label}…");
+                var temp = path + ".download";
+                await using var model = await WhisperGgmlDownloader.Default.GetGgmlModelAsync(spec.Type);
                 await using (var output = File.Create(temp)) await model.CopyToAsync(output);
-                File.Move(temp, _modelPath, true);
+                File.Move(temp, path, true);
             }
             StatusChanged?.Invoke("Loading Whisper on the GPU…");
-            _factory = WhisperFactory.FromPath(_modelPath);
+            var factory = WhisperFactory.FromPath(path);
+            // Swap under the inference lock so an in-flight transcription finishes on the old model.
+            await _inference.WaitAsync();
+            try
+            {
+                _factory?.Dispose();
+                _factory = factory;
+                _loadedModel = desired;
+            }
+            finally { _inference.Release(); }
             StatusChanged?.Invoke("Whisper ready");
         }
         finally { _initialization.Release(); }
     }
 
-    public async Task<string?> TranscribeAsync(byte[] wav, string language, bool skipIfBusy = false, string? prompt = null)
+    public async Task<string?> TranscribeAsync(byte[] wav, string language, bool skipIfBusy = false, string? prompt = null, bool bestQuality = false)
     {
         await EnsureReadyAsync();
         if (skipIfBusy)
@@ -56,6 +85,9 @@ public sealed class WhisperService : IDisposable
         {
             var builder = _factory!.CreateBuilder().WithLanguage(language);
             if (!string.IsNullOrWhiteSpace(prompt)) builder = builder.WithPrompt(prompt);
+            // Beam search explores several decoding paths and picks the most likely one —
+            // noticeably more accurate than greedy, so use it for text that gets inserted.
+            if (bestQuality) builder.WithBeamSearchSamplingStrategy();
             using var processor = builder.Build();
             await using var audio = new MemoryStream(wav, writable: false);
             var text = new StringBuilder();

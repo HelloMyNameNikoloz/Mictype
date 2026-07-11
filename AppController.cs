@@ -1,0 +1,307 @@
+using System.Collections.ObjectModel;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Threading;
+using MicType.Services;
+using MicType.UI;
+using Forms = System.Windows.Forms;
+
+namespace MicType;
+
+public sealed class AppController : IDisposable
+{
+    private readonly AppStorage _storage = new();
+    private readonly AppSettings _settings;
+    private readonly ObservableCollection<HistoryEntry> _history;
+    private readonly KeyboardHook _keyboard = new();
+    private readonly AudioRecorder _recorder = new();
+    private readonly WhisperService _whisper;
+    private readonly OllamaService _ollama = new();
+    private readonly TextInsertionService _inserter = new();
+    private readonly PillWindow _pill = new();
+    private readonly Forms.NotifyIcon _tray = new();
+    private Icon? _trayIcon;
+    private IntPtr _trayIconHandle;
+    private readonly DispatcherTimer _partialTimer = new() { Interval = TimeSpan.FromMilliseconds(1400) };
+    private TargetContext? _target;
+    private bool _processing;
+    private bool _disposed;
+
+    public AppController()
+    {
+        _settings = _storage.LoadSettings();
+        _history = new ObservableCollection<HistoryEntry>(_storage.LoadHistory().OrderByDescending(x => x.CreatedAt));
+        _whisper = new WhisperService(_storage);
+    }
+
+    public void Start()
+    {
+        BuildTrayMenu();
+        _trayIcon = CreateTrayIcon();
+        _tray.Icon = _trayIcon;
+        _tray.Text = "MicType — local smart dictation";
+        _tray.Visible = true;
+        _tray.DoubleClick += (_, _) => ShowHistoryOnly();
+
+        _keyboard.Enabled = _settings.Enabled;
+        _keyboard.WinHPressed += () => Application.Current.Dispatcher.BeginInvoke(ToggleDictation);
+        _keyboard.EscapePressed += () => Application.Current.Dispatcher.BeginInvoke(CancelDictation);
+        _keyboard.Install();
+        _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
+        _recorder.LevelChanged += level => Application.Current.Dispatcher.BeginInvoke(() => _pill.SetLevel(level));
+        _recorder.SilenceReached += () => Application.Current.Dispatcher.BeginInvoke(() => _ = StopDictationAsync());
+        _whisper.StatusChanged += status =>
+        {
+            _storage.Log(status);
+            _ = Application.Current.Dispatcher.BeginInvoke(() => _pill.SetState(status, "First setup can take a moment", "#8B6FE8"));
+        };
+        _partialTimer.Tick += async (_, _) => await UpdatePartialAsync();
+        _pill.SetHistory(_history);
+        _pill.HideRequested += () => _pill.Hide();
+        _pill.CopyRequested += text => { _inserter.Copy(text); _pill.SetState("Copied", "Ready to paste anywhere", "#3BC985"); };
+        _pill.HistorySelected += entry =>
+        {
+            if (_recorder.IsRecording) CancelDictation();
+            _ = UseHistoryAsync(entry);
+        };
+        Application.Current.MainWindow = _pill;
+
+        StartupService.SetEnabled(_settings.StartWithWindows);
+        _ = _storage.SaveSettingsAsync(_settings);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _whisper.EnsureReadyAsync();
+                if (_settings.Mode != RewriteMode.Literal && _settings.KeepOllamaWarm)
+                {
+                    _storage.Log("Warming Ollama model…");
+                    await _ollama.WarmAsync(_settings.OllamaModel);
+                    _storage.Log("Ollama warm");
+                }
+            }
+            catch (Exception ex)
+            {
+                _storage.Log("Whisper setup failed: " + ex);
+                _ = Application.Current.Dispatcher.BeginInvoke(() => _pill.SetError("Whisper setup failed: " + ex.Message));
+            }
+        });
+    }
+
+    private void ToggleDictation()
+    {
+        _storage.Log("Win+H intercepted");
+        if (!_settings.Enabled) return;
+        if (_recorder.IsRecording) { _ = StopDictationAsync(); return; }
+        if (_processing) return;
+        StartDictation();
+    }
+
+    private void StartDictation()
+    {
+        _target = _inserter.CaptureTarget();
+        _pill.SetHistory(_history);
+        _pill.BeginListening(_settings.Mode, _target.IsEditable);
+        try
+        {
+            _recorder.Start();
+            _keyboard.CaptureEscape = true;
+            _storage.Log($"Recording started; target={_target.ApplicationName}; editable={_target.IsEditable}");
+            _partialTimer.Start();
+        }
+        catch (Exception ex) { _pill.SetError("Microphone could not start: " + ex.Message); }
+    }
+
+    private void CancelDictation()
+    {
+        if (!_recorder.IsRecording) return;
+        _partialTimer.Stop();
+        _recorder.Stop();
+        _keyboard.CaptureEscape = false;
+        _storage.Log("Recording cancelled");
+        _pill.Hide();
+    }
+
+    private async Task UpdatePartialAsync()
+    {
+        if (!_recorder.IsRecording || _recorder.Duration.TotalSeconds < 1) return;
+        var wav = _recorder.SnapshotWav();
+        try
+        {
+            var partial = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, true));
+            if (!string.IsNullOrWhiteSpace(partial)) _pill.SetLiveText(partial);
+        }
+        catch { }
+    }
+
+    private async Task StopDictationAsync()
+    {
+        if (_processing || !_recorder.IsRecording) return;
+        _processing = true;
+        _keyboard.CaptureEscape = false;
+        _partialTimer.Stop();
+        var wav = _recorder.Stop();
+        _storage.Log("Recording stopped; transcription starting");
+        try
+        {
+            _pill.SetState("Transcribing", "Turning speech into text…", "#8B6FE8");
+            var raw = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language));
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                _pill.SetError("I couldn't hear enough speech to transcribe.");
+                return;
+            }
+            _pill.SetLiveText(raw);
+            var final = raw;
+            if (_settings.Mode != RewriteMode.Literal)
+            {
+                _pill.SetState(_settings.Mode == RewriteMode.Polish ? "Polishing" : "Refining", "Preserving what you meant…", "#F0A94A");
+                final = await _ollama.RewriteAsync(raw, _settings.Mode, _settings.OllamaModel, _settings.KeepOllamaWarm);
+            }
+
+            var inserted = _target is not null && await _inserter.InsertAsync(_target, final);
+            var entry = new HistoryEntry
+            {
+                RawText = raw, FinalText = final, Mode = _settings.Mode, Inserted = inserted,
+                TargetApplication = _target?.ApplicationName ?? "Unknown app"
+            };
+            _history.Insert(0, entry);
+            while (_history.Count > _settings.HistoryLimit) _history.RemoveAt(_history.Count - 1);
+            await _storage.SaveHistoryAsync(_history);
+            _pill.SetHistory(_history);
+            _pill.ShowResult(raw, final, inserted);
+            if (inserted) { await Task.Delay(1700); _pill.Hide(); }
+        }
+        catch (Exception ex) { _storage.Log("Dictation failed: " + ex); _pill.SetError(ex.Message); }
+        finally { _processing = false; }
+    }
+
+    private async Task UseHistoryAsync(HistoryEntry entry)
+    {
+        var target = _target ?? _inserter.CaptureTarget();
+        if (target.IsEditable && await _inserter.InsertAsync(target, entry.FinalText))
+        {
+            _pill.SetState("Inserted from history", target.ApplicationName, "#3BC985");
+            await Task.Delay(1100);
+            _pill.Hide();
+        }
+        else
+        {
+            _inserter.Copy(entry.FinalText);
+            _pill.SetState("Copied from history", "No editable field was focused", "#F0A94A");
+        }
+    }
+
+    private void ShowHistoryOnly()
+    {
+        _target = _inserter.CaptureTarget();
+        _pill.SetHistory(_history);
+        _pill.SetState("Dictation history", "Choose an item to insert or copy", "#4A8CFF");
+        _pill.SetLiveText(_history.Count == 0 ? "No dictations yet — press Win+H and start speaking." : "Your recent dictations are available below.");
+        _pill.Show();
+        _pill.PositionAtBottom();
+    }
+
+    private void BuildTrayMenu()
+    {
+        var menu = new Forms.ContextMenuStrip();
+        var enabled = new Forms.ToolStripMenuItem("Enabled") { Checked = _settings.Enabled, CheckOnClick = false };
+        enabled.Click += async (_, _) =>
+        {
+            _settings.Enabled = !_settings.Enabled;
+            _keyboard.Enabled = _settings.Enabled;
+            enabled.Checked = _settings.Enabled;
+            await _storage.SaveSettingsAsync(_settings);
+        };
+        menu.Items.Add(enabled);
+        menu.Items.Add(new Forms.ToolStripMenuItem("Show history", null, (_, _) => Application.Current.Dispatcher.BeginInvoke(ShowHistoryOnly)));
+        menu.Items.Add(new Forms.ToolStripSeparator());
+
+        var modes = new Forms.ToolStripMenuItem("Rewrite mode");
+        foreach (var mode in Enum.GetValues<RewriteMode>())
+        {
+            var item = new Forms.ToolStripMenuItem(ModeLabel(mode)) { Tag = mode, Checked = mode == _settings.Mode };
+            item.Click += async (_, _) =>
+            {
+                _settings.Mode = (RewriteMode)item.Tag!;
+                foreach (Forms.ToolStripMenuItem sibling in modes.DropDownItems.OfType<Forms.ToolStripMenuItem>()) sibling.Checked = ReferenceEquals(sibling, item);
+                await _storage.SaveSettingsAsync(_settings);
+            };
+            modes.DropDownItems.Add(item);
+        }
+        menu.Items.Add(modes);
+
+        var startup = new Forms.ToolStripMenuItem("Start with Windows") { Checked = _settings.StartWithWindows };
+        startup.Click += async (_, _) =>
+        {
+            _settings.StartWithWindows = !_settings.StartWithWindows;
+            startup.Checked = _settings.StartWithWindows;
+            StartupService.SetEnabled(_settings.StartWithWindows);
+            await _storage.SaveSettingsAsync(_settings);
+        };
+        menu.Items.Add(startup);
+
+        var keepWarm = new Forms.ToolStripMenuItem("Keep Ollama warm (faster)") { Checked = _settings.KeepOllamaWarm };
+        keepWarm.Click += async (_, _) =>
+        {
+            _settings.KeepOllamaWarm = !_settings.KeepOllamaWarm;
+            keepWarm.Checked = _settings.KeepOllamaWarm;
+            await _storage.SaveSettingsAsync(_settings);
+            if (_settings.KeepOllamaWarm) await _ollama.WarmAsync(_settings.OllamaModel);
+            else await _ollama.UnloadAsync(_settings.OllamaModel);
+        };
+        menu.Items.Add(keepWarm);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add(new Forms.ToolStripMenuItem("Exit MicType", null, (_, _) => Application.Current.Dispatcher.BeginInvoke(() => Application.Current.Shutdown())));
+        _tray.ContextMenuStrip = menu;
+    }
+
+    private static string ModeLabel(RewriteMode mode) => mode switch
+    {
+        RewriteMode.Literal => "Literal — transcription only",
+        RewriteMode.Clean => "Clean — corrections only",
+        RewriteMode.Polish => "Polish — natural, same meaning (default)",
+        RewriteMode.Smart => "Smart — stronger rewrite",
+        _ => mode.ToString()
+    };
+
+    private Icon CreateTrayIcon()
+    {
+        using var bitmap = new Bitmap(32, 32);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.Clear(System.Drawing.Color.Transparent);
+            using var blue = new SolidBrush(System.Drawing.Color.FromArgb(64, 132, 255));
+            using var dark = new SolidBrush(System.Drawing.Color.FromArgb(22, 29, 42));
+            using var white = new Pen(System.Drawing.Color.White, 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            graphics.FillEllipse(dark, 1, 1, 30, 30);
+            graphics.FillEllipse(blue, 4, 4, 24, 24);
+            graphics.DrawArc(white, 11, 7, 10, 13, 0, 180);
+            graphics.DrawLine(white, 11, 13, 11, 15);
+            graphics.DrawLine(white, 21, 13, 21, 15);
+            graphics.DrawArc(white, 9, 11, 14, 11, 0, 180);
+            graphics.DrawLine(white, 16, 22, 16, 25);
+            graphics.DrawLine(white, 12, 25, 20, 25);
+        }
+        _trayIconHandle = bitmap.GetHicon();
+        return Icon.FromHandle(_trayIconHandle);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _partialTimer.Stop();
+        _tray.Visible = false;
+        _tray.Dispose();
+        _trayIcon?.Dispose();
+        if (_trayIconHandle != IntPtr.Zero) NativeMethods.DestroyIcon(_trayIconHandle);
+        _keyboard.Dispose();
+        _recorder.Dispose();
+        _whisper.Dispose();
+        _ollama.Dispose();
+    }
+}

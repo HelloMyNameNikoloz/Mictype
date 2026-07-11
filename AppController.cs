@@ -47,6 +47,8 @@ public sealed class AppController : IDisposable
         _whisper = new WhisperService(_storage);
     }
 
+    public void Log(string message) => _storage.Log(message);
+
     public void Start(bool openDashboard = false)
     {
         BuildTrayMenu();
@@ -74,8 +76,17 @@ public sealed class AppController : IDisposable
                 _dashboard?.SetReady(status == "Whisper ready");
             });
         };
-        _partialTimer.Tick += async (_, _) => await UpdatePartialAsync();
-        _pill.HideRequested += () => _pill.Hide();
+        _partialTimer.Tick += async (_, _) =>
+        {
+            try { await UpdatePartialAsync(); }
+            catch (Exception ex) { _storage.Log("Partial update failed: " + ex); }
+        };
+        _pill.HideRequested += () =>
+        {
+            // X while recording means "cancel", not "keep recording invisibly".
+            if (_recorder.IsRecording) CancelDictation();
+            else _pill.Hide();
+        };
         _pill.CopyRequested += text => { _inserter.Copy(text); _pill.SetState("Copied", "Ready to paste anywhere", "#3BC985"); };
         Application.Current.MainWindow = _pill;
 
@@ -145,10 +156,17 @@ public sealed class AppController : IDisposable
         if (!_settings.Enabled) return;
         if (_recorder.IsRecording)
         {
-            _pill.SetState("Still listening", "Press Escape when you are finished", "#4A8CFF");
+            _ = StopDictationAsync(); // Win+H toggles: second press finishes the dictation
             return;
         }
-        if (_processing) return;
+        if (_processing)
+        {
+            // Still transcribing or inserting the previous dictation — surface that
+            // instead of eating the key press.
+            _pill.Show();
+            _pill.PositionAtBottom();
+            return;
+        }
         StartDictation();
     }
 

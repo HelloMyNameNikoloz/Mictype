@@ -44,7 +44,7 @@ public sealed class TextInsertionService
         try { previous = Clipboard.GetDataObject(); } catch { }
         try
         {
-            Clipboard.SetText(text, TextDataFormat.UnicodeText);
+            if (!await TrySetClipboardAsync(text)) return false;
             NativeMethods.SetForegroundWindow(target.WindowHandle);
             await Task.Delay(120);
             var inputs = new[]
@@ -61,7 +61,22 @@ public sealed class TextInsertionService
 
     public void Copy(string text)
     {
-        try { Clipboard.SetText(text, TextDataFormat.UnicodeText); } catch { }
+        _ = TrySetClipboardAsync(text);
+    }
+
+    // Another app briefly holding the clipboard open is common; retry instead of failing.
+    private static async Task<bool> TrySetClipboardAsync(string text)
+    {
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text, TextDataFormat.UnicodeText);
+                return true;
+            }
+            catch { await Task.Delay(70); }
+        }
+        return false;
     }
 
     private static NativeMethods.Input Key(ushort vk, bool up) => new()

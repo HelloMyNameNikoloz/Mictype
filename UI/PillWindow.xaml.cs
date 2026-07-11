@@ -52,7 +52,7 @@ public partial class PillWindow : Window
         CopyButton.Visibility = Visibility.Collapsed;
         SetState("Listening…", !hasTarget
             ? "No text field focused — result stays in history"
-            : autoFinish ? "Esc to finish · pauses may finish automatically" : "Esc to finish", "#4A8CFF");
+            : autoFinish ? "Win+H or Esc to finish · pauses may finish automatically" : "Win+H or Esc to finish", "#4A8CFF");
         Show();
         PositionAtBottom();
     }
@@ -94,6 +94,7 @@ public partial class PillWindow : Window
             CopyButton.Visibility = Visibility.Visible;
             SetState("Not inserted", "No editable text field was focused — copy it instead", "#F0A94A");
         }
+        Show();
         PositionAtBottom();
     }
 

@@ -25,6 +25,18 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // A crash takes the Win+H hook down with it, so log unexpected errors and keep running.
+        DispatcherUnhandledException += (_, args) =>
+        {
+            _controller?.Log("Unhandled dispatcher exception: " + args.Exception);
+            args.Handled = true;
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            _controller?.Log("Unobserved task exception: " + args.Exception);
+            args.SetObserved();
+        };
+
         _controller = new AppController();
         _controller.Start(!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase));
         _openDashboardEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "MicType.Local.OpenDashboard");

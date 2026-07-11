@@ -33,9 +33,19 @@ public sealed class AudioRecorder : IDisposable
         _heardSpeech = false;
         _stopping = 0;
         _started = _lastSpeech = DateTimeOffset.Now;
-        _input = new WaveInEvent { DeviceNumber = DeviceNumber, WaveFormat = new WaveFormat(16000, 16, 1), BufferMilliseconds = 80, NumberOfBuffers = 3 };
-        _input.DataAvailable += OnData;
-        _input.StartRecording();
+        try
+        {
+            _input = new WaveInEvent { DeviceNumber = DeviceNumber, WaveFormat = new WaveFormat(16000, 16, 1), BufferMilliseconds = 80, NumberOfBuffers = 3 };
+            _input.DataAvailable += OnData;
+            _input.StartRecording();
+        }
+        catch
+        {
+            // A failed start must not leave the recorder looking like it is recording.
+            _input?.Dispose();
+            _input = null;
+            throw;
+        }
         _silenceTimer = new System.Timers.Timer(100) { AutoReset = true };
         _silenceTimer.Elapsed += (_, _) =>
         {

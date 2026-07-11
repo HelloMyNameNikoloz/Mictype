@@ -2,8 +2,11 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Data;
+using System.Windows.Interop;
+using System.Windows.Threading;
 using NAudio.Wave;
 
 namespace MicType.UI;
@@ -15,7 +18,9 @@ public partial class DashboardWindow : Window
     private readonly ICollectionView _historyView;
     private readonly string _dataPath;
     private readonly string _modelsPath;
+    private readonly DispatcherTimer _applyTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(450) };
     private bool _allowClose;
+    private bool _loadingSettings;
 
     public event Action? ApplyRequested;
     public event Action<HistoryEntry>? CopyRequested;
@@ -28,6 +33,7 @@ public partial class DashboardWindow : Window
         _history = history;
         _dataPath = dataPath;
         _modelsPath = modelsPath;
+        _loadingSettings = true;
         InitializeComponent();
 
         ModeCombo.ItemsSource = Enum.GetValues<RewriteMode>();
@@ -35,24 +41,40 @@ public partial class DashboardWindow : Window
             .Select(i => new MicrophoneChoice(i, WaveIn.GetCapabilities(i).ProductName)).ToList();
         MicrophoneCombo.ItemsSource = microphones;
         LoadSettings();
+        _applyTimer.Tick += (_, _) =>
+        {
+            _applyTimer.Stop();
+            CaptureSettings();
+            ApplyRequested?.Invoke();
+        };
+        EnabledCheck.Click += (_, _) => ScheduleApply();
+        StartupCheck.Click += (_, _) => ScheduleApply();
+        WarmCheck.Click += (_, _) => ScheduleApply();
+        ModeCombo.SelectionChanged += (_, _) => ScheduleApply();
+        MicrophoneCombo.SelectionChanged += (_, _) => ScheduleApply();
+        _loadingSettings = false;
 
         HistoryGrid.ItemsSource = _history;
         _historyView = CollectionViewSource.GetDefaultView(HistoryGrid.ItemsSource);
         DataPathText.Text = _dataPath;
-        VersionText.Text = $"MicType {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0"}";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+        VersionText.Text = $"MicType {version}";
+        SidebarVersion.Text = $"Version {version}";
         Closing += OnClosing;
+        SourceInitialized += (_, _) => ApplyWindowAppearance();
     }
 
     public void ShowDashboard(bool history = false)
     {
         LoadSettings();
-        if (history) MainTabs.SelectedItem = HistoryTab;
+        SelectSection(history ? "History" : "General");
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         Topmost = true;
         Topmost = false;
         Focus();
+        if (!history) _ = Dispatcher.BeginInvoke(GeneralScroll.ScrollToTop, DispatcherPriority.Loaded);
     }
 
     public void SetReady(bool ready)
@@ -65,6 +87,7 @@ public partial class DashboardWindow : Window
 
     private void LoadSettings()
     {
+        _loadingSettings = true;
         EnabledCheck.IsChecked = _settings.Enabled;
         StartupCheck.IsChecked = _settings.StartWithWindows;
         ModeCombo.SelectedItem = _settings.Mode;
@@ -74,9 +97,10 @@ public partial class DashboardWindow : Window
         SilenceSlider.Value = _settings.SilenceMilliseconds;
         MicrophoneCombo.SelectedValue = _settings.MicrophoneDeviceNumber;
         if (MicrophoneCombo.SelectedIndex < 0 && MicrophoneCombo.Items.Count > 0) MicrophoneCombo.SelectedIndex = 0;
+        _loadingSettings = false;
     }
 
-    private void ApplyButton_Click(object sender, RoutedEventArgs e)
+    private void CaptureSettings()
     {
         _settings.Enabled = EnabledCheck.IsChecked == true;
         _settings.StartWithWindows = StartupCheck.IsChecked == true;
@@ -86,13 +110,41 @@ public partial class DashboardWindow : Window
         _settings.SilenceMilliseconds = (int)SilenceSlider.Value;
         _settings.MicrophoneDeviceNumber = MicrophoneCombo.SelectedValue is int device ? device : 0;
         WarmCheck.IsEnabled = _settings.UseOllama;
-        ApplyRequested?.Invoke();
-        StatusText.Text = "Settings saved";
+    }
+
+    private void ScheduleApply()
+    {
+        if (_loadingSettings) return;
+        CaptureSettings();
+        _applyTimer.Stop();
+        _applyTimer.Start();
     }
 
     private void SilenceSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (SilenceLabel is not null) SilenceLabel.Text = $"Finish after {(int)e.NewValue} ms of silence";
+        ScheduleApply();
+    }
+
+    private void OllamaCheck_Click(object sender, RoutedEventArgs e)
+    {
+        WarmCheck.IsEnabled = OllamaCheck.IsChecked == true;
+        ScheduleApply();
+    }
+
+    private void Navigation_Click(object sender, RoutedEventArgs e)
+    {
+        SelectSection(sender == HistoryNav ? "History" : sender == HelpNav ? "Help" : "General");
+    }
+
+    private void SelectSection(string section)
+    {
+        GeneralPanel.Visibility = section == "General" ? Visibility.Visible : Visibility.Collapsed;
+        HistoryPanel.Visibility = section == "History" ? Visibility.Visible : Visibility.Collapsed;
+        HelpPanel.Visibility = section == "Help" ? Visibility.Visible : Visibility.Collapsed;
+        GeneralNav.IsChecked = section == "General";
+        HistoryNav.IsChecked = section == "History";
+        HelpNav.IsChecked = section == "Help";
     }
 
     private void HistorySearch_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
@@ -115,7 +167,25 @@ public partial class DashboardWindow : Window
     private void OpenData_Click(object sender, RoutedEventArgs e) => OpenFolder(_dataPath);
     private void OpenModels_Click(object sender, RoutedEventArgs e) => OpenFolder(_modelsPath);
     private static void OpenFolder(string path) => Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
+    private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    private void Maximize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+    private void WindowClose_Click(object sender, RoutedEventArgs e) => Close();
     private void OnClosing(object? sender, CancelEventArgs e) { if (!_allowClose) { e.Cancel = true; Hide(); } }
 
-    private sealed record MicrophoneChoice(int Number, string Name);
+    private void ApplyWindowAppearance()
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        var dark = 1;
+        var round = 2;
+        DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
+        DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    private sealed record MicrophoneChoice(int Number, string Name)
+    {
+        public override string ToString() => Name;
+    }
 }

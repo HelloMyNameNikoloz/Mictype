@@ -30,6 +30,8 @@ This publishes a self-contained build into `%LOCALAPPDATA%\MicType\app`, launche
 
 It also creates a Start-menu entry and registers MicType under Windows **Installed apps** with an uninstaller. Launching MicType from Start opens the dashboard even when the tray process is already running.
 
+The dashboard uses pane-based navigation and grouped, automatically saved settings. There is no separate Apply step: toggles, writing mode, microphone, and silence timing persist shortly after they change.
+
 ## Controls
 
 - `Win+H`: start/finish dictation

@@ -21,6 +21,7 @@ public sealed class AppController : IDisposable
     private readonly OllamaService _ollama = new();
     private readonly TextInsertionService _inserter = new();
     private readonly PillWindow _pill = new();
+    private DashboardWindow? _dashboard;
     private readonly Forms.NotifyIcon _tray = new();
     private Icon? _trayIcon;
     private IntPtr _trayIconHandle;
@@ -36,26 +37,31 @@ public sealed class AppController : IDisposable
         _whisper = new WhisperService(_storage);
     }
 
-    public void Start()
+    public void Start(bool openDashboard = false)
     {
         BuildTrayMenu();
         _trayIcon = CreateTrayIcon();
         _tray.Icon = _trayIcon;
         _tray.Text = "MicType — local smart dictation";
         _tray.Visible = true;
-        _tray.DoubleClick += (_, _) => ShowHistoryOnly();
+        _tray.DoubleClick += (_, _) => Application.Current.Dispatcher.BeginInvoke(OpenDashboard);
 
         _keyboard.Enabled = _settings.Enabled;
         _keyboard.WinHPressed += () => Application.Current.Dispatcher.BeginInvoke(ToggleDictation);
         _keyboard.EscapePressed += () => Application.Current.Dispatcher.BeginInvoke(CancelDictation);
         _keyboard.Install();
         _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
+        _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
         _recorder.LevelChanged += level => Application.Current.Dispatcher.BeginInvoke(() => _pill.SetLevel(level));
         _recorder.SilenceReached += () => Application.Current.Dispatcher.BeginInvoke(() => _ = StopDictationAsync());
         _whisper.StatusChanged += status =>
         {
             _storage.Log(status);
-            _ = Application.Current.Dispatcher.BeginInvoke(() => _pill.SetState(status, "First setup can take a moment", "#8B6FE8"));
+            _ = Application.Current.Dispatcher.BeginInvoke(() =>
+            {
+                _pill.SetState(status, "First setup can take a moment", "#8B6FE8");
+                _dashboard?.SetReady(status == "Whisper ready");
+            });
         };
         _partialTimer.Tick += async (_, _) => await UpdatePartialAsync();
         _pill.SetHistory(_history);
@@ -75,7 +81,7 @@ public sealed class AppController : IDisposable
             try
             {
                 await _whisper.EnsureReadyAsync();
-                if (_settings.Mode != RewriteMode.Literal && _settings.KeepOllamaWarm)
+                if (_settings.UseOllama && _settings.Mode != RewriteMode.Literal && _settings.KeepOllamaWarm)
                 {
                     _storage.Log("Warming Ollama model…");
                     await _ollama.WarmAsync(_settings.OllamaModel);
@@ -88,6 +94,45 @@ public sealed class AppController : IDisposable
                 _ = Application.Current.Dispatcher.BeginInvoke(() => _pill.SetError("Whisper setup failed: " + ex.Message));
             }
         });
+        if (openDashboard) OpenDashboard();
+    }
+
+    public void OpenDashboard(bool history = false)
+    {
+        if (_dashboard is null)
+        {
+            _dashboard = new DashboardWindow(_settings, _history, _storage.Root, _storage.Models);
+            _dashboard.ApplyRequested += () => _ = ApplyDashboardSettingsAsync();
+            _dashboard.CopyRequested += entry => _inserter.Copy(entry.FinalText);
+            _dashboard.DeleteRequested += entry =>
+            {
+                _history.Remove(entry);
+                _ = _storage.SaveHistoryAsync(_history);
+                _pill.SetHistory(_history);
+            };
+            _dashboard.ClearRequested += () =>
+            {
+                _history.Clear();
+                _ = _storage.SaveHistoryAsync(_history);
+                _pill.SetHistory(_history);
+            };
+        }
+        _dashboard.SetReady(_whisper.IsReady);
+        _dashboard.ShowDashboard(history);
+    }
+
+    private async Task ApplyDashboardSettingsAsync()
+    {
+        _keyboard.Enabled = _settings.Enabled;
+        _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
+        _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
+        StartupService.SetEnabled(_settings.StartWithWindows);
+        await _storage.SaveSettingsAsync(_settings);
+        if (!_settings.UseOllama || _settings.Mode == RewriteMode.Literal)
+            await _ollama.UnloadAsync(_settings.OllamaModel);
+        else if (_settings.KeepOllamaWarm)
+            await _ollama.WarmAsync(_settings.OllamaModel);
+        BuildTrayMenu();
     }
 
     private void ToggleDictation()
@@ -155,7 +200,7 @@ public sealed class AppController : IDisposable
             }
             _pill.SetLiveText(raw);
             var final = raw;
-            if (_settings.Mode != RewriteMode.Literal)
+            if (_settings.UseOllama && _settings.Mode != RewriteMode.Literal)
             {
                 _pill.SetState(_settings.Mode == RewriteMode.Polish ? "Polishing" : "Refining", "Preserving what you meant…", "#F0A94A");
                 final = await _ollama.RewriteAsync(raw, _settings.Mode, _settings.OllamaModel, _settings.KeepOllamaWarm);
@@ -207,6 +252,9 @@ public sealed class AppController : IDisposable
     private void BuildTrayMenu()
     {
         var menu = new Forms.ContextMenuStrip();
+        menu.Items.Add(new Forms.ToolStripMenuItem("Open MicType", null, (_, _) => Application.Current.Dispatcher.BeginInvoke(() => OpenDashboard())) { Font = new Font("Segoe UI", 9f, System.Drawing.FontStyle.Bold) });
+        menu.Items.Add(new Forms.ToolStripMenuItem("Open history", null, (_, _) => Application.Current.Dispatcher.BeginInvoke(() => OpenDashboard(true))));
+        menu.Items.Add(new Forms.ToolStripSeparator());
         var enabled = new Forms.ToolStripMenuItem("Enabled") { Checked = _settings.Enabled, CheckOnClick = false };
         enabled.Click += async (_, _) =>
         {
@@ -216,8 +264,10 @@ public sealed class AppController : IDisposable
             await _storage.SaveSettingsAsync(_settings);
         };
         menu.Items.Add(enabled);
-        menu.Items.Add(new Forms.ToolStripMenuItem("Show history", null, (_, _) => Application.Current.Dispatcher.BeginInvoke(ShowHistoryOnly)));
         menu.Items.Add(new Forms.ToolStripSeparator());
+
+        var useOllama = new Forms.ToolStripMenuItem("Use Ollama refinement") { Checked = _settings.UseOllama };
+        menu.Items.Add(useOllama);
 
         var modes = new Forms.ToolStripMenuItem("Rewrite mode");
         foreach (var mode in Enum.GetValues<RewriteMode>())
@@ -228,6 +278,8 @@ public sealed class AppController : IDisposable
                 _settings.Mode = (RewriteMode)item.Tag!;
                 foreach (Forms.ToolStripMenuItem sibling in modes.DropDownItems.OfType<Forms.ToolStripMenuItem>()) sibling.Checked = ReferenceEquals(sibling, item);
                 await _storage.SaveSettingsAsync(_settings);
+                if (_settings.Mode == RewriteMode.Literal) await _ollama.UnloadAsync(_settings.OllamaModel);
+                else if (_settings.UseOllama && _settings.KeepOllamaWarm) await _ollama.WarmAsync(_settings.OllamaModel);
             };
             modes.DropDownItems.Add(item);
         }
@@ -244,6 +296,7 @@ public sealed class AppController : IDisposable
         menu.Items.Add(startup);
 
         var keepWarm = new Forms.ToolStripMenuItem("Keep Ollama warm (faster)") { Checked = _settings.KeepOllamaWarm };
+        keepWarm.Enabled = _settings.UseOllama;
         keepWarm.Click += async (_, _) =>
         {
             _settings.KeepOllamaWarm = !_settings.KeepOllamaWarm;
@@ -253,16 +306,30 @@ public sealed class AppController : IDisposable
             else await _ollama.UnloadAsync(_settings.OllamaModel);
         };
         menu.Items.Add(keepWarm);
+
+        useOllama.Click += async (_, _) =>
+        {
+            _settings.UseOllama = !_settings.UseOllama;
+            useOllama.Checked = _settings.UseOllama;
+            keepWarm.Enabled = _settings.UseOllama;
+            await _storage.SaveSettingsAsync(_settings);
+            if (!_settings.UseOllama || _settings.Mode == RewriteMode.Literal)
+                await _ollama.UnloadAsync(_settings.OllamaModel);
+            else if (_settings.KeepOllamaWarm)
+                await _ollama.WarmAsync(_settings.OllamaModel);
+        };
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add(new Forms.ToolStripMenuItem("Exit MicType", null, (_, _) => Application.Current.Dispatcher.BeginInvoke(() => Application.Current.Shutdown())));
+        var previous = _tray.ContextMenuStrip;
         _tray.ContextMenuStrip = menu;
+        previous?.Dispose();
     }
 
     private static string ModeLabel(RewriteMode mode) => mode switch
     {
         RewriteMode.Literal => "Literal — transcription only",
         RewriteMode.Clean => "Clean — corrections only",
-        RewriteMode.Polish => "Polish — natural, same meaning (default)",
+        RewriteMode.Polish => "Polish — natural, same meaning",
         RewriteMode.Smart => "Smart — stronger rewrite",
         _ => mode.ToString()
     };
@@ -297,6 +364,11 @@ public sealed class AppController : IDisposable
         _partialTimer.Stop();
         _tray.Visible = false;
         _tray.Dispose();
+        if (_dashboard is not null)
+        {
+            _dashboard.AllowClose();
+            _dashboard.Close();
+        }
         _trayIcon?.Dispose();
         if (_trayIconHandle != IntPtr.Zero) NativeMethods.DestroyIcon(_trayIconHandle);
         _keyboard.Dispose();

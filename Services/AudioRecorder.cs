@@ -16,6 +16,7 @@ public sealed class AudioRecorder : IDisposable
     public bool IsRecording => _input is not null && Volatile.Read(ref _stopping) == 0;
     public TimeSpan Duration => DateTimeOffset.Now - _started;
     public int SilenceMilliseconds { get; set; } = 900;
+    public int DeviceNumber { get; set; } = 0;
     public event Action<float>? LevelChanged;
     public event Action? SilenceReached;
 
@@ -26,7 +27,7 @@ public sealed class AudioRecorder : IDisposable
         _heardSpeech = false;
         _stopping = 0;
         _started = _lastSpeech = DateTimeOffset.Now;
-        _input = new WaveInEvent { WaveFormat = new WaveFormat(16000, 16, 1), BufferMilliseconds = 80, NumberOfBuffers = 3 };
+        _input = new WaveInEvent { DeviceNumber = DeviceNumber, WaveFormat = new WaveFormat(16000, 16, 1), BufferMilliseconds = 80, NumberOfBuffers = 3 };
         _input.DataAvailable += OnData;
         _input.StartRecording();
         _silenceTimer = new System.Timers.Timer(100) { AutoReset = true };

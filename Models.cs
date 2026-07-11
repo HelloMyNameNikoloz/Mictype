@@ -12,10 +12,12 @@ public sealed class AppSettings
 {
     public bool Enabled { get; set; } = true;
     public bool StartWithWindows { get; set; } = true;
-    public RewriteMode Mode { get; set; } = RewriteMode.Polish;
+    public RewriteMode Mode { get; set; } = RewriteMode.Literal;
     public string OllamaModel { get; set; } = "gpt-oss:20b";
+    public bool UseOllama { get; set; } = false;
     public bool KeepOllamaWarm { get; set; } = true;
     public string Language { get; set; } = "en";
+    public int MicrophoneDeviceNumber { get; set; } = 0;
     public int SilenceMilliseconds { get; set; } = 900;
     public int HistoryLimit { get; set; } = 100;
 }

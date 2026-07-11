@@ -7,10 +7,10 @@ Local Windows smart dictation that replaces `Win+H` while enabled.
 - Lives in the Windows notification area and starts at sign-in.
 - Press `Win+H` to begin; press it again or pause to finish.
 - Shows live Whisper text in a floating pill.
-- Uses local `gpt-oss:20b` through Ollama for optional cleanup.
+- Can optionally use local `gpt-oss:20b` through Ollama for cleanup; it is disabled by default.
 - Pastes into the text field that was focused when dictation began.
 - Keeps persistent history when no field was selected or insertion fails.
-- Provides Literal, Clean, **Polish** (default), and Smart rewrite modes.
+- Provides **Literal** (default), Clean, Polish, and Smart rewrite modes.
 
 ## Run from source
 
@@ -28,12 +28,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 This publishes a self-contained build into `%LOCALAPPDATA%\MicType\app`, launches it, and lets MicType register itself under the current user's Windows startup key.
 
+It also creates a Start-menu entry and registers MicType under Windows **Installed apps** with an uninstaller. Launching MicType from Start opens the dashboard even when the tray process is already running.
+
 ## Controls
 
 - `Win+H`: start/finish dictation
 - Tray icon double-click: show recent history
-- Tray menu: enable/disable, select rewrite mode, startup, exit
+- Tray icon double-click or **Open MicType**: open the dashboard
+- Tray menu: enable/disable, independently toggle Ollama, select rewrite mode, startup, exit
 - `Keep Ollama warm`: faster Polish/Smart responses; turn it off to release the large model after each use
+
+Literal mode or disabling `Use Ollama refinement` bypasses the language model completely. The Whisper transcript is inserted as soon as transcription finishes.
 
 To insert an older entry somewhere else, focus the destination field, press `Win+H`, and choose the entry from the pill's history dropdown. MicType cancels the new recording and inserts that saved entry.
 

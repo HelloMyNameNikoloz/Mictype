@@ -232,8 +232,8 @@ final text.
 
 | `WhisperModel` | GGML file | Size | Notes |
 | --- | --- | ---: | --- |
-| `SmallEnglish` | `ggml-small.en.bin` | ~490 MB | fastest |
-| `MediumEnglish` | `ggml-medium.en.bin` | ~1.5 GB | |
+| `Small` | `ggml-small.bin` | ~490 MB | fastest, multilingual |
+| `Medium` | `ggml-medium.bin` | ~1.5 GB | multilingual |
 | `LargeTurbo` | `ggml-large-v3-turbo.bin` | ~1.6 GB | ≈ large accuracy, much faster |
 | `Large` *(default)* | `ggml-large-v3.bin` | ~3 GB | maximum accuracy |
 
@@ -245,6 +245,9 @@ final text.
 - **Two decoding tiers:** committed chunks and the final tail use
   `WithBeamSearchSamplingStrategy()` (accuracy); the live preview uses greedy
   with `skipIfBusy` (a zero-timeout semaphore try — a busy GPU just skips a tick).
+- **Automatic language:** every processor uses Whisper language detection when
+  `Language` is `"auto"` (the default). The former hidden `"en"` default is
+  migrated automatically, and every selectable model is multilingual.
 - Output scrubbing removes only known noise tokens (`[BLANK_AUDIO]`, `[MUSIC]`,
   …), then collapses whitespace. Legitimate literal content such as `[TODO]`
   is preserved. Silence yields `""`, which the controller reports as "couldn't
@@ -343,7 +346,7 @@ Loaded enum values, ranges, and nullable strings are normalized before use.
 | `StartWithWindows` | bool | `true` |
 | `Mode` | `RewriteMode` (int) | `Literal` |
 | `WhisperModel` | `WhisperModel` (int) | `Large` |
-| `Language` | string | `"en"` |
+| `Language` | string | `"auto"` |
 | `UseOllama` | bool | `false` |
 | `OllamaModel` | string | `"gpt-oss:20b"` |
 | `KeepOllamaWarm` | bool | `true` |

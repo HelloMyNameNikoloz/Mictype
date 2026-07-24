@@ -40,8 +40,8 @@ public partial class DashboardWindow : Window
         ModeCombo.ItemsSource = Enum.GetValues<RewriteMode>();
         ModelCombo.ItemsSource = new[]
         {
-            new ModelChoice(WhisperModel.SmallEnglish, "Small — fastest"),
-            new ModelChoice(WhisperModel.MediumEnglish, "Medium — better"),
+            new ModelChoice(WhisperModel.Small, "Small — fastest, multilingual"),
+            new ModelChoice(WhisperModel.Medium, "Medium — better, multilingual"),
             new ModelChoice(WhisperModel.LargeTurbo, "Large Turbo — great, quick"),
             new ModelChoice(WhisperModel.Large, "Large v3 — maximum accuracy")
         };

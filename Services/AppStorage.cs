@@ -75,7 +75,12 @@ public sealed class AppStorage
     {
         settings.Mode = Enum.IsDefined(settings.Mode) ? settings.Mode : RewriteMode.Literal;
         settings.WhisperModel = Enum.IsDefined(settings.WhisperModel) ? settings.WhisperModel : WhisperModel.Large;
-        settings.Language = string.IsNullOrWhiteSpace(settings.Language) ? "en" : settings.Language.Trim();
+        // "en" was the old hidden default, not an explicit user choice (there is
+        // no language selector). Migrate it to automatic spoken-language detection.
+        settings.Language = string.IsNullOrWhiteSpace(settings.Language) ||
+            string.Equals(settings.Language.Trim(), "en", StringComparison.OrdinalIgnoreCase)
+            ? "auto"
+            : settings.Language.Trim().ToLowerInvariant();
         settings.OllamaModel = string.IsNullOrWhiteSpace(settings.OllamaModel) ? "gpt-oss:20b" : settings.OllamaModel.Trim();
         settings.MicrophoneDeviceName ??= "";
         settings.SilenceMilliseconds = Math.Clamp(settings.SilenceMilliseconds, 500, 3000);

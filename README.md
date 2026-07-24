@@ -5,6 +5,9 @@ Local, private dictation for Windows. Press **Win + H**, speak, done.
 Everything runs on your machine — Whisper for speech recognition, optionally a local
 Ollama model for cleanup. Nothing ever leaves your PC.
 
+Spoken language is detected automatically for each dictation; German, English,
+and other Whisper-supported languages are transcribed in the language spoken.
+
 ## Install
 
 ```powershell

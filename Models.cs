@@ -12,8 +12,8 @@ public enum RewriteMode
 
 public enum WhisperModel
 {
-    SmallEnglish,
-    MediumEnglish,
+    Small,
+    Medium,
     LargeTurbo,
     Large
 }
@@ -26,7 +26,7 @@ public sealed class AppSettings
     public string OllamaModel { get; set; } = "gpt-oss:20b";
     public bool UseOllama { get; set; } = false;
     public bool KeepOllamaWarm { get; set; } = true;
-    public string Language { get; set; } = "en";
+    public string Language { get; set; } = "auto";
     public WhisperModel WhisperModel { get; set; } = WhisperModel.Large;
     // -1 uses the Windows wave mapper, so changes to the default input device are
     // picked up automatically. The name keeps explicit selections stable even

@@ -36,8 +36,8 @@ public sealed class WhisperService : IDisposable
 
     internal static (GgmlType Type, string File, string Label) GetModelSpec(WhisperModel model) => model switch
     {
-        WhisperModel.SmallEnglish => (GgmlType.SmallEn, "ggml-small.en.bin", "small.en (~490 MB)"),
-        WhisperModel.MediumEnglish => (GgmlType.MediumEn, "ggml-medium.en.bin", "medium.en (~1.5 GB)"),
+        WhisperModel.Small => (GgmlType.Small, "ggml-small.bin", "small multilingual (~490 MB)"),
+        WhisperModel.Medium => (GgmlType.Medium, "ggml-medium.bin", "medium multilingual (~1.5 GB)"),
         WhisperModel.LargeTurbo => (GgmlType.LargeV3Turbo, "ggml-large-v3-turbo.bin", "large-v3-turbo (~1.6 GB)"),
         _ => (GgmlType.LargeV3, "ggml-large-v3.bin", "large-v3 (~3 GB)")
     };
@@ -87,7 +87,10 @@ public sealed class WhisperService : IDisposable
 
         try
         {
-            var builder = _factory!.CreateBuilder().WithLanguage(language);
+            var builder = _factory!.CreateBuilder();
+            builder = IsAutomaticLanguage(language)
+                ? builder.WithLanguageDetection()
+                : builder.WithLanguage(language);
             if (!string.IsNullOrWhiteSpace(prompt)) builder = builder.WithPrompt(prompt);
             // Beam search explores several decoding paths and picks the most likely one —
             // noticeably more accurate than greedy, so use it for text that gets inserted.
@@ -106,6 +109,10 @@ public sealed class WhisperService : IDisposable
         var cleaned = NoiseTokens.Replace(text, " ");
         return Whitespace.Replace(cleaned, " ").Trim();
     }
+
+    internal static bool IsAutomaticLanguage(string? language) =>
+        string.IsNullOrWhiteSpace(language) ||
+        string.Equals(language, "auto", StringComparison.OrdinalIgnoreCase);
 
     public void Dispose()
     {

@@ -1,6 +1,9 @@
+using System.Diagnostics;
 using NAudio.Wave;
 
 namespace MicType.Services;
+
+public sealed record AudioInputDevice(int Number, string Name);
 
 public sealed class AudioRecorder : IDisposable
 {
@@ -13,43 +16,144 @@ public sealed class AudioRecorder : IDisposable
     private WaveInEvent? _input;
     private System.Timers.Timer? _silenceTimer;
     private DateTimeOffset _started;
-    private DateTimeOffset _lastSpeech;
-    private bool _heardSpeech;
+    private long _lastSpeechTimestamp;
+    private int _heardSpeech;
     private int _stopping;
+    private int _silenceMilliseconds = 900;
+    private int _autoFinishEnabled;
 
     public bool IsRecording => _input is not null && Volatile.Read(ref _stopping) == 0;
     public TimeSpan Duration => DateTimeOffset.Now - _started;
     public TimeSpan UncommittedDuration { get { lock (_sync) return TimeSpan.FromSeconds((double)_pcm.Count / BytesPerSecond); } }
-    public int SilenceMilliseconds { get; set; } = 900;
-    public bool AutoFinishEnabled { get; set; }
-    public int DeviceNumber { get; set; } = 0;
+    public int SilenceMilliseconds
+    {
+        get => Volatile.Read(ref _silenceMilliseconds);
+        set => Volatile.Write(ref _silenceMilliseconds, Math.Clamp(value, 500, 3000));
+    }
+    public bool AutoFinishEnabled
+    {
+        get => Volatile.Read(ref _autoFinishEnabled) != 0;
+        set => Volatile.Write(ref _autoFinishEnabled, value ? 1 : 0);
+    }
+    public int DeviceNumber { get; set; } = -1;
+    public int ActiveDeviceNumber { get; private set; } = -1;
     public event Action<float>? LevelChanged;
     public event Action? SilenceReached;
+
+    public static IReadOnlyList<AudioInputDevice> GetInputDevices()
+    {
+        var devices = new List<AudioInputDevice>();
+        int count;
+        try { count = WaveIn.DeviceCount; }
+        catch { return devices; }
+
+        for (var number = 0; number < count; number++)
+        {
+            try
+            {
+                devices.Add(new AudioInputDevice(number, WaveIn.GetCapabilities(number).ProductName));
+            }
+            catch
+            {
+                // A device can disappear between DeviceCount and GetCapabilities
+                // (USB, Bluetooth, docking). Ignore that stale slot.
+            }
+        }
+        return devices;
+    }
+
+    public static int ResolveDeviceNumber(int savedNumber, string? savedName)
+    {
+        var devices = GetInputDevices();
+        if (!string.IsNullOrWhiteSpace(savedName))
+        {
+            // Prefer the previous slot when duplicate product names exist, then
+            // fall back to the matching name at its new Windows-assigned index.
+            var sameSlot = devices.FirstOrDefault(device =>
+                device.Number == savedNumber &&
+                string.Equals(device.Name, savedName, StringComparison.OrdinalIgnoreCase));
+            if (sameSlot is not null) return sameSlot.Number;
+
+            var moved = devices.FirstOrDefault(device =>
+                string.Equals(device.Name, savedName, StringComparison.OrdinalIgnoreCase));
+            if (moved is not null) return moved.Number;
+
+            // The preferred device is currently disconnected. Do not trust its
+            // old slot: Windows may already have assigned that index to a
+            // completely different microphone.
+            return -1;
+        }
+
+        return savedNumber == -1 || devices.Any(device => device.Number == savedNumber)
+            ? savedNumber
+            : -1;
+    }
+
+    public static string DescribeDevice(int number)
+    {
+        if (number == -1) return "Windows default microphone";
+        return GetInputDevices().FirstOrDefault(device => device.Number == number)?.Name
+            ?? $"microphone {number}";
+    }
 
     public void Start()
     {
         if (_input is not null) return;
         lock (_sync) { _pcm.Clear(); _quietBoundary = 0; }
-        _heardSpeech = false;
+        Volatile.Write(ref _heardSpeech, 0);
         _stopping = 0;
-        _started = _lastSpeech = DateTimeOffset.Now;
-        try
+        ActiveDeviceNumber = -1;
+        _started = DateTimeOffset.Now;
+        Interlocked.Exchange(ref _lastSpeechTimestamp, Stopwatch.GetTimestamp());
+        var devices = GetInputDevices();
+        var candidates = new List<int>();
+        if (DeviceNumber == -1 || devices.Any(device => device.Number == DeviceNumber))
+            candidates.Add(DeviceNumber);
+        if (!candidates.Contains(-1)) candidates.Add(-1);
+        candidates.AddRange(devices.Select(device => device.Number).Where(number => !candidates.Contains(number)));
+
+        Exception? lastError = null;
+        foreach (var candidate in candidates)
         {
-            _input = new WaveInEvent { DeviceNumber = DeviceNumber, WaveFormat = new WaveFormat(16000, 16, 1), BufferMilliseconds = 80, NumberOfBuffers = 3 };
-            _input.DataAvailable += OnData;
-            _input.StartRecording();
+            var input = new WaveInEvent
+            {
+                DeviceNumber = candidate,
+                WaveFormat = new WaveFormat(16000, 16, 1),
+                BufferMilliseconds = 80,
+                NumberOfBuffers = 3
+            };
+            input.DataAvailable += OnData;
+            try
+            {
+                input.StartRecording();
+                _input = input;
+                ActiveDeviceNumber = candidate;
+                lastError = null;
+                break;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                input.DataAvailable -= OnData;
+                try { input.Dispose(); }
+                catch { }
+            }
         }
-        catch
-        {
-            // A failed start must not leave the recorder looking like it is recording.
-            _input?.Dispose();
-            _input = null;
-            throw;
-        }
+
+        if (_input is null)
+            throw new InvalidOperationException(
+                devices.Count == 0
+                    ? "No microphone is currently available. Check Windows microphone access and reconnect the device."
+                    : "Windows could not open any available microphone. Close apps using exclusive microphone access and try again.",
+                lastError);
+
         _silenceTimer = new System.Timers.Timer(100) { AutoReset = true };
         _silenceTimer.Elapsed += (_, _) =>
         {
-            if (AutoFinishEnabled && _heardSpeech && Duration.TotalMilliseconds > 900 && (DateTimeOffset.Now - _lastSpeech).TotalMilliseconds >= SilenceMilliseconds)
+            var silentMilliseconds = Stopwatch.GetElapsedTime(
+                Interlocked.Read(ref _lastSpeechTimestamp)).TotalMilliseconds;
+            if (AutoFinishEnabled && Volatile.Read(ref _heardSpeech) != 0 &&
+                Duration.TotalMilliseconds > 900 && silentMilliseconds >= SilenceMilliseconds)
                 SilenceReached?.Invoke();
         };
         _silenceTimer.Start();
@@ -72,7 +176,11 @@ public sealed class AudioRecorder : IDisposable
             if (rms <= SpeechRmsThreshold) _quietBoundary = _pcm.Count;
         }
 
-        if (rms > SpeechRmsThreshold) { _heardSpeech = true; _lastSpeech = DateTimeOffset.Now; }
+        if (rms > SpeechRmsThreshold)
+        {
+            Volatile.Write(ref _heardSpeech, 1);
+            Interlocked.Exchange(ref _lastSpeechTimestamp, Stopwatch.GetTimestamp());
+        }
         LevelChanged?.Invoke(Math.Clamp(rms * 9, 0, 1));
     }
 
@@ -109,10 +217,20 @@ public sealed class AudioRecorder : IDisposable
         _silenceTimer = null;
         if (_input is not null)
         {
-            _input.StopRecording();
-            _input.DataAvailable -= OnData;
-            _input.Dispose();
+            var input = _input;
             _input = null;
+            try { input.StopRecording(); }
+            catch
+            {
+                // Unplugging a USB/Bluetooth microphone while recording must
+                // still release the recorder and allow the next Win+H to start.
+            }
+            finally
+            {
+                input.DataAvailable -= OnData;
+                try { input.Dispose(); }
+                catch { }
+            }
         }
         return SnapshotWav();
     }

@@ -23,4 +23,9 @@
     <Page Remove="tests\**\*.xaml" />
     <None Remove="tests\**\*" />
   </ItemGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>MicType.SmokeTests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
 </Project>

@@ -39,6 +39,8 @@ public sealed class AppController : IDisposable
     private readonly System.Text.StringBuilder _committed = new();
     private readonly object _textSync = new();
     private Task _chunkChain = Task.CompletedTask;
+    private long _dictationGeneration;
+    private int _partialUpdateRunning;
 
     public AppController()
     {
@@ -64,7 +66,8 @@ public sealed class AppController : IDisposable
         _keyboard.Install();
         _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
         _recorder.AutoFinishEnabled = _settings.AutoFinishEnabled;
-        _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
+        NormalizeLegacyMicrophoneSetting();
+        ConfigureRecorderDevice();
         _recorder.LevelChanged += level => Application.Current.Dispatcher.BeginInvoke(() => _pill.SetLevel(level));
         _recorder.SilenceReached += () => Application.Current.Dispatcher.BeginInvoke(() => _ = StopDictationAsync());
         _whisper.StatusChanged += status =>
@@ -87,7 +90,7 @@ public sealed class AppController : IDisposable
             if (_recorder.IsRecording) CancelDictation();
             else _pill.Hide();
         };
-        _pill.CopyRequested += text => { _inserter.Copy(text); _pill.SetState("Copied", "Ready to paste anywhere", "#3BC985"); };
+        _pill.CopyRequested += text => _inserter.CopyAsync(text);
         Application.Current.MainWindow = _pill;
 
         StartupService.SetEnabled(_settings.StartWithWindows);
@@ -140,7 +143,7 @@ public sealed class AppController : IDisposable
         _keyboard.Enabled = _settings.Enabled;
         _recorder.SilenceMilliseconds = _settings.SilenceMilliseconds;
         _recorder.AutoFinishEnabled = _settings.AutoFinishEnabled;
-        _recorder.DeviceNumber = _settings.MicrophoneDeviceNumber;
+        ConfigureRecorderDevice();
         StartupService.SetEnabled(_settings.StartWithWindows);
         _whisper.SetModel(_settings.WhisperModel);
         _ = Task.Run(async () =>
@@ -182,6 +185,7 @@ public sealed class AppController : IDisposable
 
     private void StartDictation()
     {
+        Interlocked.Increment(ref _dictationGeneration);
         _target = _inserter.CaptureTarget();
         lock (_textSync) _committed.Clear();
         _chunkChain = Task.CompletedTask;
@@ -189,17 +193,53 @@ public sealed class AppController : IDisposable
         _pill.BeginListening(_target.IsEditable, _settings.AutoFinishEnabled);
         try
         {
+            // Resolve on every recording. Windows can reorder WaveIn indices or
+            // change the default device while MicType keeps running.
+            ConfigureRecorderDevice();
             _recorder.Start();
             _keyboard.CaptureEscape = true;
-            _storage.Log($"Recording started; target={_target.ApplicationName}; editable={_target.IsEditable}");
+            var fallback = _recorder.ActiveDeviceNumber != _recorder.DeviceNumber
+                ? $"; fallbackFrom={AudioRecorder.DescribeDevice(_recorder.DeviceNumber)}"
+                : "";
+            _storage.Log($"Recording started; microphone={AudioRecorder.DescribeDevice(_recorder.ActiveDeviceNumber)}{fallback}; target={_target.ApplicationName}; editable={_target.IsEditable}");
             _partialTimer.Start();
         }
-        catch (Exception ex) { _pill.SetError("Microphone could not start: " + ex.Message); }
+        catch (Exception ex)
+        {
+            _keyboard.CaptureEscape = false;
+            _partialTimer.Stop();
+            _storage.Log("Microphone start failed: " + ex);
+            _pill.SetError("Microphone could not start: " + ex.Message);
+        }
+    }
+
+    private void ConfigureRecorderDevice()
+    {
+        _recorder.DeviceNumber = AudioRecorder.ResolveDeviceNumber(
+            _settings.MicrophoneDeviceNumber,
+            _settings.MicrophoneDeviceName);
+    }
+
+    private void NormalizeLegacyMicrophoneSetting()
+    {
+        // Older settings stored only a volatile WaveIn index. Preserve it when
+        // it still exists, otherwise migrate the broken selection to Windows'
+        // default mapper. New explicit choices also persist their product name.
+        if (!string.IsNullOrWhiteSpace(_settings.MicrophoneDeviceName)) return;
+        var devices = AudioRecorder.GetInputDevices();
+        var legacy = devices.FirstOrDefault(device => device.Number == _settings.MicrophoneDeviceNumber);
+        if (legacy is not null)
+            _settings.MicrophoneDeviceName = legacy.Name;
+        else
+            _settings.MicrophoneDeviceNumber = -1;
     }
 
     private void CancelDictation()
     {
         if (!_recorder.IsRecording) return;
+        // Any chunk already in flight belongs to the cancelled session and must
+        // never append into a dictation started immediately afterwards.
+        Interlocked.Increment(ref _dictationGeneration);
         _partialTimer.Stop();
         _recorder.Stop();
         _keyboard.CaptureEscape = false;
@@ -209,36 +249,47 @@ public sealed class AppController : IDisposable
 
     private async Task UpdatePartialAsync()
     {
-        if (!_recorder.IsRecording || _recorder.Duration.TotalSeconds < 1) return;
-        var chunk = _recorder.TryTakeChunkWav(ChunkMinSeconds, ChunkMaxSeconds);
-        if (chunk is not null) QueueChunk(chunk);
-        if (_recorder.UncommittedDuration.TotalSeconds < 1)
-        {
-            _pill.SetLiveText(CommittedText());
-            return;
-        }
-        var wav = _recorder.SnapshotWav();
+        if (Interlocked.Exchange(ref _partialUpdateRunning, 1) != 0) return;
         try
         {
+            if (!_recorder.IsRecording || _recorder.Duration.TotalSeconds < 1) return;
+            var generation = Volatile.Read(ref _dictationGeneration);
+            var chunk = _recorder.TryTakeChunkWav(ChunkMinSeconds, ChunkMaxSeconds);
+            if (chunk is not null) QueueChunk(chunk, generation);
+            if (_recorder.UncommittedDuration.TotalSeconds < 1)
+            {
+                _pill.SetLiveText(CommittedText());
+                return;
+            }
+
+            // Large v3 previews can take longer than the timer interval. Do not
+            // allocate another WAV or queue redundant work while Whisper is busy.
+            if (_whisper.IsInferenceBusy) return;
+
+            var wav = _recorder.SnapshotWav();
             var partial = await Task.Run(() => _whisper.TranscribeAsync(wav, _settings.Language, true, PromptTail()));
-            if (!_recorder.IsRecording) return;
+            if (!_recorder.IsRecording || generation != Volatile.Read(ref _dictationGeneration)) return;
             if (!string.IsNullOrWhiteSpace(partial)) _pill.SetLiveText(Combine(CommittedText(), partial));
         }
-        catch { }
+        catch (Exception ex) { _storage.Log("Live preview failed: " + ex); }
+        finally { Volatile.Write(ref _partialUpdateRunning, 0); }
     }
 
-    private void QueueChunk(byte[] wav)
+    private void QueueChunk(byte[] wav, long generation)
     {
         var previous = _chunkChain;
         _chunkChain = Task.Run(async () =>
         {
-            await previous;
+            try { await previous; }
+            catch (Exception ex) { _storage.Log("Previous chunk failed: " + ex); }
+            if (generation != Volatile.Read(ref _dictationGeneration)) return;
             try
             {
                 var text = await _whisper.TranscribeAsync(wav, _settings.Language, false, PromptTail(), bestQuality: true);
-                if (!string.IsNullOrWhiteSpace(text))
+                if (generation == Volatile.Read(ref _dictationGeneration) && !string.IsNullOrWhiteSpace(text))
                     lock (_textSync)
                     {
+                        if (generation != Volatile.Read(ref _dictationGeneration)) return;
                         if (_committed.Length > 0) _committed.Append(' ');
                         _committed.Append(text.Trim());
                     }
@@ -267,6 +318,10 @@ public sealed class AppController : IDisposable
         _keyboard.CaptureEscape = false;
         _partialTimer.Stop();
         var wav = _recorder.Stop();
+        // The field focused when speaking finishes is authoritative. This also
+        // preserves its UI Automation element while transcription is running.
+        var deliveryTarget = _inserter.CaptureTarget();
+        _pill.SetTargetWindow(deliveryTarget.WindowHandle);
         _storage.Log("Recording stopped; finishing transcription");
         try
         {
@@ -291,17 +346,18 @@ public sealed class AppController : IDisposable
                 final = await _ollama.RewriteAsync(raw, _settings.Mode, _settings.OllamaModel, _settings.KeepOllamaWarm);
             }
 
-            var inserted = _target is not null && await _inserter.InsertAsync(_target, final);
+            var delivery = await _inserter.DeliverAsync(deliveryTarget, final);
             var entry = new HistoryEntry
             {
-                RawText = raw, FinalText = final, Mode = _settings.Mode, Inserted = inserted,
-                TargetApplication = _target?.ApplicationName ?? "Unknown app"
+                RawText = raw, FinalText = final, Mode = _settings.Mode, Inserted = delivery.Inserted,
+                TargetApplication = deliveryTarget.ApplicationName
             };
             _history.Insert(0, entry);
             while (_history.Count > _settings.HistoryLimit) _history.RemoveAt(_history.Count - 1);
             await _storage.SaveHistoryAsync(_history);
-            _pill.ShowResult(final, inserted);
-            if (inserted) { await Task.Delay(1500); _pill.Hide(); }
+            _storage.Log($"Text delivery; inserted={delivery.Inserted}; pasteVerified={delivery.PasteVerified}; clipboardFallback={delivery.CopiedToClipboard}; target={deliveryTarget.ApplicationName}; editable={deliveryTarget.IsEditable}");
+            _pill.ShowResult(final, delivery.Inserted, delivery.CopiedToClipboard, delivery.PasteVerified);
+            if (delivery.Inserted) { await Task.Delay(1500); _pill.Hide(); }
         }
         catch (Exception ex) { _storage.Log("Dictation failed: " + ex); _pill.SetError(ex.Message); }
         finally { _processing = false; }

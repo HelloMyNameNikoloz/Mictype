@@ -117,9 +117,10 @@ sequenceDiagram
     U->>KH: Win+H or Esc
     KH-->>AC: StopDictationAsync
     AC->>AR: Stop() → remaining tail
+    AC->>TI: Capture currently focused field
     AC->>WS: await chunk chain, transcribe tail (beam)
-    AC->>TI: InsertAsync(committed + tail)
-    TI-->>U: Ctrl+V into the original field
+    AC->>TI: DeliverAsync(committed + tail)
+    TI-->>U: Ctrl+V into the finish-time field, or clipboard fallback
 ```
 
 ## Keyboard hook
@@ -166,6 +167,13 @@ Key handling matrix:
 
 `WaveInEvent` — 16 kHz · 16-bit · mono (Whisper's native format), 80 ms buffers × 3.
 
+The persisted WaveIn index is never trusted on its own: explicit choices are
+resolved again by product name before every recording, and `-1` uses Windows'
+current default-input mapper. If opening the preferred input fails, recording
+falls back to the Windows default and then another available input. This keeps
+USB/Bluetooth reconnects, docking changes, and reordered device indices from
+turning Win+H into `BadDeviceId`.
+
 Per buffer ([AudioRecorder.cs](Services/AudioRecorder.cs)):
 
 - Bytes appended to `_pcm` under a lock (`_pcm` holds only **un-chunked** audio).
@@ -199,6 +207,10 @@ committed = t(chunk1) ⧺ t(chunk2)     preview = committed ⧺ t(tail)
 - Chunks are transcribed on a serialized continuation chain (`_chunkChain`),
   each with `prompt =` last 200 chars of committed text, so casing/terminology
   stays coherent across cuts.
+- Live ticks never overlap and skip WAV allocation while inference is busy,
+  preventing Large v3 preview work from delaying accuracy-critical chunks.
+- Every recording has a generation ID. Cancelling invalidates it, so a chunk
+  already running for an old session cannot append into the next dictation.
 - Finish: stop mic → `await _chunkChain` → transcribe the remaining tail
   (skipped if < ⅓ s) → `committed ⧺ tail` is **one** transcript, one optional
   Ollama rewrite, one history entry. A 30-minute dictation is still exactly
@@ -233,9 +245,10 @@ final text.
 - **Two decoding tiers:** committed chunks and the final tail use
   `WithBeamSearchSamplingStrategy()` (accuracy); the live preview uses greedy
   with `skipIfBusy` (a zero-timeout semaphore try — a busy GPU just skips a tick).
-- Output scrubbing: bracketed noise tokens (`[BLANK_AUDIO]`, `[MUSIC]`, …) are
-  regex-stripped, whitespace collapsed. Silence therefore yields `""`, which
-  the controller reports as "couldn't hear enough speech".
+- Output scrubbing removes only known noise tokens (`[BLANK_AUDIO]`, `[MUSIC]`,
+  …), then collapses whitespace. Legitimate literal content such as `[TODO]`
+  is preserved. Silence yields `""`, which the controller reports as "couldn't
+  hear enough speech".
 
 ## Ollama refinement
 
@@ -258,20 +271,26 @@ budget on its mandatory reasoning trace, so the formula leaves headroom.
 
 [TextInsertionService.cs](Services/TextInsertionService.cs):
 
-1. **Capture at start** (not at finish — focus may drift during dictation):
-   foreground `HWND`, process name, and editability via UI Automation —
-   `ValuePattern.IsReadOnly`, else focusable + `Edit`/`Document` control type.
-2. **Insert:** save clipboard `IDataObject` → set text (4 attempts, 70 ms
-   apart — other apps briefly lock the clipboard) → `SetForegroundWindow` →
-   synthesized <kbd>Ctrl</kbd>+<kbd>V</kbd> via `SendInput` → restore clipboard.
-3. Not editable / insert failed → pill offers **Copy**, entry is in history
-   regardless.
+1. **Capture at finish:** the field focused when Win+H/Esc/silence finishes the
+   recording is authoritative and its UI Automation element is retained while
+   transcription runs. Detection covers writable `ValuePattern` and
+   text-capable `Edit`/`Document`/`Custom` controls.
+2. **Deliver:** save clipboard `IDataObject` → persist the finished text with
+   retries → restore the captured field → synthesize <kbd>Ctrl</kbd>+<kbd>V</kbd>.
+3. A verifiable successful paste restores the user's previous clipboard. For
+   custom editors where insertion cannot be proven, the text remains in the
+   clipboard as a safety copy. With no editable field, MicType skips key
+   injection and reports **Copied — press Ctrl+V**.
+4. Only if setting the clipboard itself fails does the pill offer **Copy**.
+   Every result is still retained in history.
 
 ## Pill window
 
 Borderless, transparent, topmost, `ShowActivated="False"` (never steals focus),
-`SizeToContent="WidthAndHeight"` — a single capsule: state dot · 4 level bars ·
-one line of text (last 46 chars) · optional Copy · ×.
+fixed at a readable 500-DIU width with `SizeToContent="Height"`. The state and
+controls remain in a compact header while the complete live transcript wraps
+below it and grows upward. It only becomes vertically scrollable when further
+growth would leave the active monitor.
 
 **Multi-monitor:** positioned on the monitor of the *target window*
 (`Screen.FromHandle`), falling back to the cursor's monitor. WinForms returns
@@ -294,8 +313,10 @@ Top  = bottomRight.Y - ActualHeight - 26;
 | Thread pool | chunk chain, Whisper inference, Ollama HTTP | `await` back to UI ctx |
 
 Guard rails: `_inference`/`_initialization` semaphores serialize all Whisper
-work; `_sync` lock protects the PCM buffer; `_textSync` protects committed
-text; `DispatcherUnhandledException` + `UnobservedTaskException` log to
+work; `_partialUpdateRunning` prevents overlapping live passes; `_sync` protects
+the PCM buffer; `_textSync` plus `_dictationGeneration` prevent cross-session
+text contamination; atomic speech timestamps coordinate NAudio and the silence
+timer. `DispatcherUnhandledException` + `UnobservedTaskException` log to
 `MicType.log` instead of crashing (a crash would take the hook down with it).
 
 ## Persistence
@@ -308,6 +329,10 @@ text; `DispatcherUnhandledException` + `UnobservedTaskException` log to
 ├── history.json          # last HistoryLimit (100) entries
 └── MicType.log           # timestamped diagnostics
 ```
+
+Settings and history are written to a sibling temporary file and atomically
+replaced, so a process interruption cannot leave a half-written JSON document.
+Loaded enum values, ranges, and nullable strings are normalized before use.
 
 <details>
 <summary><code>settings.json</code> schema (defaults)</summary>
@@ -322,7 +347,8 @@ text; `DispatcherUnhandledException` + `UnobservedTaskException` log to
 | `UseOllama` | bool | `false` |
 | `OllamaModel` | string | `"gpt-oss:20b"` |
 | `KeepOllamaWarm` | bool | `true` |
-| `MicrophoneDeviceNumber` | int | `0` |
+| `MicrophoneDeviceNumber` | int | `-1` (Windows default) |
+| `MicrophoneDeviceName` | string | `""` |
 | `AutoFinishEnabled` | bool | `false` |
 | `SilenceMilliseconds` | int | `900` |
 | `HistoryLimit` | int | `100` |

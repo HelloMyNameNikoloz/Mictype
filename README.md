@@ -22,8 +22,10 @@ and starts with Windows.
 | <kbd>Esc</kbd> | finish |
 | × on the pill | cancel and discard |
 
-The text is inserted into the field you had focused. If nothing editable was
-focused, it is kept in **History** (tray icon → Open MicType).
+The complete live transcript wraps below the pill header and grows upward while
+you speak. At finish, text is inserted into the currently focused field. If no
+editable field is detected, the result is placed in the clipboard and kept in
+**History** (tray icon → Open MicType).
 
 ## Notes
 

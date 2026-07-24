@@ -1,3 +1,5 @@
+using System.Windows.Automation;
+
 namespace MicType;
 
 public enum RewriteMode
@@ -26,7 +28,11 @@ public sealed class AppSettings
     public bool KeepOllamaWarm { get; set; } = true;
     public string Language { get; set; } = "en";
     public WhisperModel WhisperModel { get; set; } = WhisperModel.Large;
-    public int MicrophoneDeviceNumber { get; set; } = 0;
+    // -1 uses the Windows wave mapper, so changes to the default input device are
+    // picked up automatically. The name keeps explicit selections stable even
+    // when Windows reorders the legacy WaveIn device indices.
+    public int MicrophoneDeviceNumber { get; set; } = -1;
+    public string MicrophoneDeviceName { get; set; } = "";
     public bool AutoFinishEnabled { get; set; } = false;
     public int SilenceMilliseconds { get; set; } = 900;
     public int HistoryLimit { get; set; } = 100;
@@ -45,4 +51,8 @@ public sealed class HistoryEntry
     public string DisplayText => FinalText.Length <= 90 ? FinalText : FinalText[..87] + "…";
 }
 
-public sealed record TargetContext(IntPtr WindowHandle, bool IsEditable, string ApplicationName);
+public sealed record TargetContext(
+    IntPtr WindowHandle,
+    bool IsEditable,
+    string ApplicationName,
+    AutomationElement? FocusedElement = null);

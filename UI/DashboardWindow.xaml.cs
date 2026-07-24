@@ -7,7 +7,7 @@ using System.Windows;
 using System.Windows.Data;
 using System.Windows.Interop;
 using System.Windows.Threading;
-using NAudio.Wave;
+using MicType.Services;
 
 namespace MicType.UI;
 
@@ -21,6 +21,7 @@ public partial class DashboardWindow : Window
     private readonly DispatcherTimer _applyTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(450) };
     private bool _allowClose;
     private bool _loadingSettings;
+    private bool _microphoneSelectionChanged;
 
     public event Action? ApplyRequested;
     public event Action<HistoryEntry>? CopyRequested;
@@ -44,9 +45,7 @@ public partial class DashboardWindow : Window
             new ModelChoice(WhisperModel.LargeTurbo, "Large Turbo — great, quick"),
             new ModelChoice(WhisperModel.Large, "Large v3 — maximum accuracy")
         };
-        var microphones = Enumerable.Range(0, WaveIn.DeviceCount)
-            .Select(i => new MicrophoneChoice(i, WaveIn.GetCapabilities(i).ProductName)).ToList();
-        MicrophoneCombo.ItemsSource = microphones;
+        RefreshMicrophones();
         LoadSettings();
         _applyTimer.Tick += (_, _) =>
         {
@@ -59,7 +58,12 @@ public partial class DashboardWindow : Window
         WarmCheck.Click += (_, _) => ScheduleApply();
         ModeCombo.SelectionChanged += (_, _) => ScheduleApply();
         ModelCombo.SelectionChanged += (_, _) => ScheduleApply();
-        MicrophoneCombo.SelectionChanged += (_, _) => ScheduleApply();
+        MicrophoneCombo.SelectionChanged += (_, _) =>
+        {
+            if (_loadingSettings) return;
+            _microphoneSelectionChanged = true;
+            ScheduleApply();
+        };
         _loadingSettings = false;
 
         HistoryGrid.ItemsSource = _history;
@@ -74,6 +78,7 @@ public partial class DashboardWindow : Window
 
     public void ShowDashboard(bool history = false)
     {
+        RefreshMicrophones();
         LoadSettings();
         SelectSection(history ? "History" : "General");
         if (!IsVisible) Show();
@@ -106,8 +111,11 @@ public partial class DashboardWindow : Window
         AutoFinishCheck.IsChecked = _settings.AutoFinishEnabled;
         SilenceSlider.Value = _settings.SilenceMilliseconds;
         SilenceSlider.IsEnabled = _settings.AutoFinishEnabled;
-        MicrophoneCombo.SelectedValue = _settings.MicrophoneDeviceNumber;
-        if (MicrophoneCombo.SelectedIndex < 0 && MicrophoneCombo.Items.Count > 0) MicrophoneCombo.SelectedIndex = 0;
+        MicrophoneCombo.SelectedValue = AudioRecorder.ResolveDeviceNumber(
+            _settings.MicrophoneDeviceNumber,
+            _settings.MicrophoneDeviceName);
+        if (MicrophoneCombo.SelectedIndex < 0) MicrophoneCombo.SelectedValue = -1;
+        _microphoneSelectionChanged = false;
         _loadingSettings = false;
     }
 
@@ -121,7 +129,12 @@ public partial class DashboardWindow : Window
         _settings.KeepOllamaWarm = WarmCheck.IsChecked == true;
         _settings.AutoFinishEnabled = AutoFinishCheck.IsChecked == true;
         _settings.SilenceMilliseconds = (int)SilenceSlider.Value;
-        _settings.MicrophoneDeviceNumber = MicrophoneCombo.SelectedValue is int device ? device : 0;
+        if (_microphoneSelectionChanged && MicrophoneCombo.SelectedItem is MicrophoneChoice microphone)
+        {
+            _settings.MicrophoneDeviceNumber = microphone.Number;
+            _settings.MicrophoneDeviceName = microphone.IsSystemDefault ? "" : microphone.Name;
+            _microphoneSelectionChanged = false;
+        }
         WarmCheck.IsEnabled = _settings.UseOllama;
         SilenceSlider.IsEnabled = _settings.AutoFinishEnabled;
     }
@@ -132,6 +145,20 @@ public partial class DashboardWindow : Window
         CaptureSettings();
         _applyTimer.Stop();
         _applyTimer.Start();
+    }
+
+    private void RefreshMicrophones()
+    {
+        var wasLoading = _loadingSettings;
+        _loadingSettings = true;
+        var microphones = new List<MicrophoneChoice>
+        {
+            new(-1, "Windows default microphone (recommended)", true)
+        };
+        microphones.AddRange(AudioRecorder.GetInputDevices()
+            .Select(device => new MicrophoneChoice(device.Number, device.Name, false)));
+        MicrophoneCombo.ItemsSource = microphones;
+        _loadingSettings = wasLoading;
     }
 
     private void SilenceSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -204,7 +231,7 @@ public partial class DashboardWindow : Window
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
-    private sealed record MicrophoneChoice(int Number, string Name)
+    private sealed record MicrophoneChoice(int Number, string Name, bool IsSystemDefault)
     {
         public override string ToString() => Name;
     }

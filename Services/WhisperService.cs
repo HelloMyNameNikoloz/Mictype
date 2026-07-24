@@ -7,9 +7,12 @@ namespace MicType.Services;
 
 public sealed class WhisperService : IDisposable
 {
-    // Whisper annotates non-speech as bracketed tokens such as [BLANK_AUDIO] or [MUSIC].
-    private static readonly Regex NoiseTokens = new(@"\[[A-Za-z0-9 _\-]{1,30}\]", RegexOptions.Compiled);
-    private static readonly Regex ExtraSpaces = new(@"\s{2,}", RegexOptions.Compiled);
+    // Remove only known non-speech annotations. A broad bracket regex would
+    // corrupt legitimate literal dictation such as "[TODO]" or "[section 2]".
+    private static readonly Regex NoiseTokens = new(
+        @"\[(?:BLANK_AUDIO|MUSIC|APPLAUSE|LAUGHTER|SILENCE|NOISE)\]",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
 
     private readonly AppStorage _storage;
     private readonly SemaphoreSlim _inference = new(1, 1);
@@ -19,6 +22,7 @@ public sealed class WhisperService : IDisposable
     private volatile WhisperModel _model;
 
     public bool IsReady => _factory is not null;
+    public bool IsInferenceBusy => _inference.CurrentCount == 0;
     public event Action<string>? StatusChanged;
 
     public WhisperService(AppStorage storage, WhisperModel model)
@@ -30,7 +34,7 @@ public sealed class WhisperService : IDisposable
     /// <summary>Takes effect on the next transcription (or EnsureReadyAsync call).</summary>
     public void SetModel(WhisperModel model) => _model = model;
 
-    private static (GgmlType Type, string File, string Label) Spec(WhisperModel model) => model switch
+    internal static (GgmlType Type, string File, string Label) GetModelSpec(WhisperModel model) => model switch
     {
         WhisperModel.SmallEnglish => (GgmlType.SmallEn, "ggml-small.en.bin", "small.en (~490 MB)"),
         WhisperModel.MediumEnglish => (GgmlType.MediumEn, "ggml-medium.en.bin", "medium.en (~1.5 GB)"),
@@ -46,7 +50,7 @@ public sealed class WhisperService : IDisposable
         {
             var desired = _model;
             if (_factory is not null && _loadedModel == desired) return;
-            var spec = Spec(desired);
+            var spec = GetModelSpec(desired);
             var path = Path.Combine(_storage.Models, spec.File);
             if (!File.Exists(path))
             {
@@ -87,15 +91,20 @@ public sealed class WhisperService : IDisposable
             if (!string.IsNullOrWhiteSpace(prompt)) builder = builder.WithPrompt(prompt);
             // Beam search explores several decoding paths and picks the most likely one —
             // noticeably more accurate than greedy, so use it for text that gets inserted.
-            if (bestQuality) builder.WithBeamSearchSamplingStrategy();
+            if (bestQuality) builder = builder.WithBeamSearchSamplingStrategy();
             using var processor = builder.Build();
             await using var audio = new MemoryStream(wav, writable: false);
             var text = new StringBuilder();
             await foreach (var segment in processor.ProcessAsync(audio)) text.Append(segment.Text);
-            var cleaned = NoiseTokens.Replace(text.ToString(), " ");
-            return ExtraSpaces.Replace(cleaned, " ").Trim();
+            return CleanTranscript(text.ToString());
         }
         finally { _inference.Release(); }
+    }
+
+    internal static string CleanTranscript(string text)
+    {
+        var cleaned = NoiseTokens.Replace(text, " ");
+        return Whitespace.Replace(cleaned, " ").Trim();
     }
 
     public void Dispose()

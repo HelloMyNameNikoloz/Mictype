@@ -23,9 +23,10 @@ public sealed class AppStorage
     {
         try
         {
-            return File.Exists(SettingsPath)
+            var settings = File.Exists(SettingsPath)
                 ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath), JsonOptions) ?? new AppSettings()
                 : new AppSettings();
+            return NormalizeSettings(settings);
         }
         catch { return new AppSettings(); }
     }
@@ -34,9 +35,17 @@ public sealed class AppStorage
     {
         try
         {
-            return File.Exists(HistoryPath)
+            var entries = File.Exists(HistoryPath)
                 ? JsonSerializer.Deserialize<List<HistoryEntry>>(File.ReadAllText(HistoryPath), JsonOptions) ?? []
                 : [];
+            foreach (var entry in entries)
+            {
+                entry.RawText ??= "";
+                entry.FinalText ??= "";
+                entry.TargetApplication ??= "Unknown app";
+                if (!Enum.IsDefined(entry.Mode)) entry.Mode = RewriteMode.Literal;
+            }
+            return entries;
         }
         catch { return []; }
     }
@@ -44,15 +53,34 @@ public sealed class AppStorage
     public async Task SaveSettingsAsync(AppSettings settings)
     {
         await _gate.WaitAsync();
-        try { await File.WriteAllTextAsync(SettingsPath, JsonSerializer.Serialize(settings, JsonOptions)); }
+        try { await WriteJsonAtomicallyAsync(SettingsPath, settings); }
         finally { _gate.Release(); }
     }
 
     public async Task SaveHistoryAsync(IEnumerable<HistoryEntry> entries)
     {
         await _gate.WaitAsync();
-        try { await File.WriteAllTextAsync(HistoryPath, JsonSerializer.Serialize(entries, JsonOptions)); }
+        try { await WriteJsonAtomicallyAsync(HistoryPath, entries); }
         finally { _gate.Release(); }
+    }
+
+    private static async Task WriteJsonAtomicallyAsync<T>(string path, T value)
+    {
+        var temp = path + ".tmp";
+        await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(value, JsonOptions));
+        File.Move(temp, path, true);
+    }
+
+    internal static AppSettings NormalizeSettings(AppSettings settings)
+    {
+        settings.Mode = Enum.IsDefined(settings.Mode) ? settings.Mode : RewriteMode.Literal;
+        settings.WhisperModel = Enum.IsDefined(settings.WhisperModel) ? settings.WhisperModel : WhisperModel.Large;
+        settings.Language = string.IsNullOrWhiteSpace(settings.Language) ? "en" : settings.Language.Trim();
+        settings.OllamaModel = string.IsNullOrWhiteSpace(settings.OllamaModel) ? "gpt-oss:20b" : settings.OllamaModel.Trim();
+        settings.MicrophoneDeviceName ??= "";
+        settings.SilenceMilliseconds = Math.Clamp(settings.SilenceMilliseconds, 500, 3000);
+        settings.HistoryLimit = Math.Clamp(settings.HistoryLimit, 1, 1000);
+        return settings;
     }
 
     public void Log(string message)
